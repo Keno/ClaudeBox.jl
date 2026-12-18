@@ -269,6 +269,7 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
         mktempdir() do dir
             state = ClaudeBox.initialize_state(pwd())
             state.tools_prefix = joinpath(dir, "tools")
+            state.claude_prefix = joinpath(dir, "settings")
             state.build_tools_dir = joinpath(state.tools_prefix, "build_tools")
             mkpath(state.build_tools_dir)
             state.github_token = "test-token"
@@ -340,6 +341,83 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
             @test refresh_result.retryable == false
             @test occursin("no GitHub refresh token", refresh_result.reason)
         end
+    end
+
+    @testset "GitHub token isolation between sessions" begin
+        mktempdir() do dir
+            function session(; dangerous=false, no_auth=false)
+                state = ClaudeBox.initialize_state(pwd(), String[], false, dangerous, false, false, false, false, nothing, false, false, no_auth)
+                if no_auth
+                    # Nothing is loaded, whatever is saved on this machine
+                    @test isempty(state.github_token)
+                    @test isnothing(state.github_refresh_token)
+                end
+                state.claude_prefix = dir
+                no_auth || ClaudeBox.reload_github_tokens!(state)
+                return state
+            end
+            sandbox_token(state) = read(ClaudeBox.github_token_file(state), String)
+            response(access, refresh) = ClaudeBox.GitHubAuth.AccessTokenResponse(access, "bearer", "", refresh, 8 * 3600, nothing)
+            never_refresh(_; dangerous_mode) = error("unexpected refresh")
+
+            ClaudeBox.save_github_tokens(dir, "std-1", "std-refresh-1", false; expires_at=time() + 3600)
+            ClaudeBox.save_github_tokens(dir, "danger-1", "danger-refresh-1", true; expires_at=time() + 3600)
+
+            # Each mode has its own directory, and neither contains the other
+            standard, dangerous = session(), session(dangerous=true)
+            ClaudeBox.publish_saved_github_token!(standard)
+            ClaudeBox.publish_saved_github_token!(dangerous)
+            @test sandbox_token(standard) == "std-1"
+            @test sandbox_token(dangerous) == "danger-1"
+            @test dirname(ClaudeBox.github_auth_dir(standard)) == dirname(ClaudeBox.github_auth_dir(dangerous))
+            @test ClaudeBox.github_auth_dir(standard) != ClaudeBox.github_auth_dir(dangerous)
+            @test ClaudeBox.has_sandbox_github_token(standard)
+
+            # A leftover token file is not given to --no-github-auth or to an
+            # unauthenticated session
+            @test !ClaudeBox.has_sandbox_github_token(session(no_auth=true))
+            unauthenticated = session()
+            unauthenticated.github_token = ""
+            @test !ClaudeBox.has_sandbox_github_token(unauthenticated)
+            ClaudeBox.write_sandbox_github_token(unauthenticated)
+            @test sandbox_token(standard) == "std-1"
+
+            # One session refreshes; the other picks up the result instead of
+            # using its own, now invalid, refresh token
+            other = session()
+            auth_dir_inode = stat(ClaudeBox.github_auth_dir(standard)).inode
+            used = String[]
+            result = ClaudeBox.refresh_github_token_result!(standard; refresh=(token; dangerous_mode) -> begin
+                push!(used, token)
+                @test !dangerous_mode
+                (response = response("std-2", "std-refresh-2"), reason = "", retryable = true)
+            end)
+            @test result.success
+            @test used == ["std-refresh-1"]
+            @test other.github_token == "std-1"
+            @test ClaudeBox.refresh_github_token_result!(other; refresh=never_refresh).success
+            @test other.github_token == "std-2"
+            @test other.github_refresh_token == "std-refresh-2"
+            @test ClaudeBox.has_fresh_github_token(other)
+            @test sandbox_token(other) == "std-2"
+            @test sandbox_token(dangerous) == "danger-1"
+            # Running sandboxes have the directory mounted, so it must be kept
+            @test stat(ClaudeBox.github_auth_dir(standard)).inode == auth_dir_inode
+
+            # A session holding an old token does not publish it over a newer one
+            other.github_token = "std-1"
+            ClaudeBox.publish_saved_github_token!(other)
+            @test sandbox_token(other) == "std-2"
+
+            # A failed refresh is reported, and releases the lock
+            failure(_; dangerous_mode) = (response = nothing, reason = "nope", retryable = false)
+            result = ClaudeBox.refresh_github_token_result!(standard; refresh=failure)
+            @test !result.success
+            @test result.reason == "nope"
+            @test !any(endswith(".lock"), readdir(dir))
+        end
+
+        @test ClaudeBox._main(["--no-github-auth", "--dangerous-github-auth"]) == 1
     end
 
     @testset "GitHub repo clone does not record token" begin
@@ -428,6 +506,19 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
         @test !haskey(env, "GITHUB_TOKEN")
         @test !haskey(env, "GH_TOKEN")
         @test !any(contains("test-token"), values(env))
+
+        # The mount follows the auth mode, at the same path inside the sandbox
+        mktempdir() do dir
+            token_mount(state) = get(ClaudeBox.create_sandbox_config(state).mounts, ClaudeBox.SANDBOX_GITHUB_AUTH_DIR, nothing)
+            state.claude_prefix = dir
+            for dangerous in (false, true)
+                state.dangerous_github_auth = dangerous
+                ClaudeBox.write_sandbox_github_token(state)
+                @test token_mount(state).host_path == realpath(ClaudeBox.github_auth_dir(state))
+            end
+            state.no_github_auth = true
+            @test token_mount(state) === nothing
+        end
     end
 
     @testset "Host git config identity" begin

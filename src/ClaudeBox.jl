@@ -8,6 +8,7 @@ using BinaryBuilderToolchains: HostToolsToolchain
 using Scratch
 using JSON
 using HTTP
+using FileWatching.Pidfile: mkpidlock
 using REPL.Terminals: raw!, TTYTerminal
 using SHA: sha256
 
@@ -131,6 +132,7 @@ mutable struct AppState
     preserve_path::Bool
     kvm::Bool
     worktree_rw::Bool
+    no_github_auth::Bool
 end
 
 """
@@ -194,6 +196,11 @@ function _main(args::Vector{String})::Cint
         return 1
     end
 
+    if options["no_github_auth"] && options["dangerous_github_auth"]
+        cprintln(RED, "Error: --no-github-auth and --dangerous-github-auth cannot be used together")
+        return 1
+    end
+
     # Show banner
     print_banner()
 
@@ -207,21 +214,24 @@ function _main(args::Vector{String})::Cint
     end
 
     # Initialize application state
-    state = initialize_state(options["work_dir"], options["claude_args"], options["bash"], options["dangerous_github_auth"], options["gemini"], options["opencode"], options["codex"], options["preserve"], options["profile"], options["kvm"], options["worktree_rw"])
+    state = initialize_state(options["work_dir"], options["claude_args"], options["bash"], options["dangerous_github_auth"], options["gemini"], options["opencode"], options["codex"], options["preserve"], options["profile"], options["kvm"], options["worktree_rw"], options["no_github_auth"])
 
     # Handle GitHub authentication (enabled by default)
     if !options["no_github_auth"]
-        # The refresh token stays on the host. When available, renew the access
-        # token immediately so the sandbox starts with a fresh token and a known
-        # expiry time.
-        if has_github_refresh_token(state)
+        # The refresh token stays on the host. Refreshing invalidates the token
+        # other sessions are using until they reread the shared file, so only do
+        # it when the saved token is expired, about to expire, or rejected.
+        if has_fresh_github_token(state) && GitHubAuth.validate_token(state.github_token; silent=true)
+            cprintln(GREEN, "✓ Using existing valid GitHub token")
+            publish_saved_github_token!(state)
+        elseif has_github_refresh_token(state)
             cprintln(YELLOW, "Refreshing GitHub token...")
             refresh_result = refresh_github_token_result!(state; verbose=true)
             if refresh_result.success
                 cprintln(GREEN, "✓ GitHub token refreshed successfully")
             elseif !isempty(state.github_token) && GitHubAuth.validate_token(state.github_token; silent=true)
                 cprintln(YELLOW, "⚠ Failed to refresh GitHub token ($(refresh_result.reason)); using existing valid token")
-                write_sandbox_github_token(state)
+                publish_saved_github_token!(state)
             else
                 cprintln(YELLOW, "Failed to refresh token ($(refresh_result.reason)), requesting new authentication...")
                 state.github_token = ""
@@ -231,7 +241,7 @@ function _main(args::Vector{String})::Cint
         elseif !isempty(state.github_token)
             if GitHubAuth.validate_token(state.github_token; silent=true)
                 cprintln(GREEN, "✓ Using existing valid GitHub token")
-                write_sandbox_github_token(state)
+                publish_saved_github_token!(state)
             else
                 cprintln(YELLOW, "Existing GitHub token is invalid, requesting new authentication...")
                 state.github_token = ""
@@ -261,7 +271,9 @@ function _main(args::Vector{String})::Cint
             auth_task = @task try
                 token_response = GitHubAuth.authenticate(dangerous_mode=state.dangerous_github_auth)
                 if GitHubAuth.validate_token(token_response.access_token)
-                    store_github_token_response!(state, token_response)
+                    with_github_token_lock(state) do
+                        store_github_token_response!(state, token_response)
+                    end
                     filename = state.dangerous_github_auth ? "github_tokens_dangerous.json" : "github_tokens.json"
                     token_path = joinpath(state.claude_prefix, filename)
                     cprintln(GREEN, "✓ GitHub authenticated and token saved")
@@ -302,7 +314,7 @@ function _main(args::Vector{String})::Cint
     end
 
     # Keep a reference to the host refresh task while run_sandbox blocks.
-    github_refresh_task = options["no_github_auth"] ? nothing : start_github_token_refresh_task!(state)
+    github_refresh_task = start_github_token_refresh_task!(state)
 
     # Create and run sandbox
     run_sandbox(state)
@@ -433,7 +445,8 @@ function print_help()
         --reset             Reset tools (Node.js, npm, git, gh) but keep Claude settings
         --reset-all         Reset everything including Claude settings
         --reset-julia       Reset Julia depot only (packages and registries)
-        --no-github-auth    Skip GitHub authentication (enabled by default)
+        --no-github-auth    Skip GitHub authentication, and give the sandbox no
+                            GitHub token even if one is saved
         --dangerous-github-auth  Use GitHub auth with broader permissions (repo creation, etc)
         --bash              Keep bash shell open after claude exits
         --kvm               Pass /dev/kvm through to the sandbox (enables
@@ -485,7 +498,7 @@ function print_help()
     """)
 end
 
-function initialize_state(work_dir::String, claude_args::Vector{String}=String[], keep_bash::Bool=false, dangerous_github_auth::Bool=false, use_gemini::Bool=false, use_opencode::Bool=false, use_codex::Bool=false, preserve_path::Bool=false, claude_profile::Union{String, Nothing}=nothing, kvm::Bool=false, worktree_rw::Bool=false)::AppState
+function initialize_state(work_dir::String, claude_args::Vector{String}=String[], keep_bash::Bool=false, dangerous_github_auth::Bool=false, use_gemini::Bool=false, use_opencode::Bool=false, use_codex::Bool=false, preserve_path::Bool=false, claude_profile::Union{String, Nothing}=nothing, kvm::Bool=false, worktree_rw::Bool=false, no_github_auth::Bool=false)::AppState
     if !isnothing(claude_profile)
         claude_profile = validate_profile_name(claude_profile)
     end
@@ -537,10 +550,15 @@ function initialize_state(work_dir::String, claude_args::Vector{String}=String[]
     codex_bin = joinpath(npm_dir, "bin", "codex")
     codex_installed = isfile(codex_bin)
 
-    # Load existing GitHub tokens if available
-    tokens = load_github_tokens(claude_prefix, dangerous_github_auth)
+    # Load existing GitHub tokens if available. With --no-github-auth the saved
+    # token must not be used for anything, so do not load it at all.
+    tokens = if no_github_auth
+        (access_token = "", refresh_token = nothing, expires_at = nothing)
+    else
+        load_github_tokens(claude_prefix, dangerous_github_auth)
+    end
 
-    return AppState(tools_prefix, claude_prefix, julia_depot_prefix, nodejs_dir, npm_dir, gh_cli_dir, build_tools_dir, toolchain_dir, juliaup_dir, julia_dir, claude_profile, claude_home_dir, claude_json_path, gemini_home_dir, opencode_home_dir, codex_home_dir, local_dir, work_dir, claude_installed, gemini_installed, opencode_installed, codex_installed, tokens.access_token, tokens.refresh_token, tokens.expires_at, claude_args, keep_bash, nothing, dangerous_github_auth, use_gemini, use_opencode, use_codex, preserve_path, kvm, worktree_rw)
+    return AppState(tools_prefix, claude_prefix, julia_depot_prefix, nodejs_dir, npm_dir, gh_cli_dir, build_tools_dir, toolchain_dir, juliaup_dir, julia_dir, claude_profile, claude_home_dir, claude_json_path, gemini_home_dir, opencode_home_dir, codex_home_dir, local_dir, work_dir, claude_installed, gemini_installed, opencode_installed, codex_installed, tokens.access_token, tokens.refresh_token, tokens.expires_at, claude_args, keep_bash, nothing, dangerous_github_auth, use_gemini, use_opencode, use_codex, preserve_path, kvm, worktree_rw, no_github_auth)
 end
 
 """
@@ -693,8 +711,58 @@ function handle_claude_sandbox_repo!(state::AppState)
     state.claude_sandbox_dir = sandbox_repo_dir
 end
 
-github_auth_dir(state::AppState) = joinpath(state.tools_prefix, "github_auth")
+# Directory holding the access token for the sandboxes to read. All sandboxes with
+# the same auth mode share one, since GitHub invalidates the previous access token
+# on refresh, but a sandbox must never see the other mode's token. Running
+# sandboxes have this directory bind-mounted, so replace the file inside it, never
+# the directory itself. (Older versions used a single `github_auth` directory under
+# `tools_prefix` and may still mount all of it, so do not put anything there.)
+github_auth_dir(state::AppState) =
+    joinpath(state.claude_prefix, "github_auth", state.dangerous_github_auth ? "dangerous" : "standard")
 github_token_file(state::AppState) = joinpath(github_auth_dir(state), "token")
+
+# Whether this sandbox should be given the token file
+has_sandbox_github_token(state::AppState) =
+    !state.no_github_auth && !isempty(state.github_token) && isfile(github_token_file(state))
+
+has_fresh_github_token(state::AppState) =
+    !isempty(state.github_token) && !isnothing(state.github_token_expires_at) &&
+    state.github_token_expires_at > time() + GITHUB_TOKEN_REFRESH_SKEW_SECONDS
+
+"""
+    with_github_token_lock(f, state::AppState)
+
+Run `f` while holding the lock on the saved tokens for this auth mode. Refresh
+tokens are single-use, so concurrent sessions must not refresh at the same time.
+Not reentrant.
+"""
+function with_github_token_lock(f, state::AppState)
+    mkpath(state.claude_prefix)
+    lock_file = joinpath(state.claude_prefix, state.dangerous_github_auth ? "github_tokens_dangerous.lock" : "github_tokens.lock")
+    # `stale_age` recovers the lock if its holder was killed
+    return mkpidlock(f, lock_file; stale_age=15, poll_interval=1)
+end
+
+# Replace the in-memory tokens with the saved ones, which another session may have
+# refreshed. Must be called with the token lock held.
+function reload_github_tokens!(state::AppState)
+    tokens = load_github_tokens(state.claude_prefix, state.dangerous_github_auth)
+    if !isempty(tokens.access_token)
+        state.github_token = tokens.access_token
+        state.github_refresh_token = tokens.refresh_token
+        state.github_token_expires_at = tokens.expires_at
+    end
+    return nothing
+end
+
+# Make the saved access token available to the sandboxes
+function publish_saved_github_token!(state::AppState)
+    with_github_token_lock(state) do
+        reload_github_tokens!(state)
+        write_sandbox_github_token(state)
+    end
+    return nothing
+end
 
 has_github_refresh_token(state::AppState) =
     !isnothing(state.github_refresh_token) && !isempty(something(state.github_refresh_token, ""))
@@ -736,32 +804,45 @@ function write_private_file(path::String, content::String)
 end
 
 function write_sandbox_github_token(state::AppState)
+    # Other sessions may be using the file, so never remove it
+    isempty(state.github_token) && return nothing
     token_file = github_token_file(state)
     mkpath(dirname(token_file))
-    if isempty(state.github_token)
-        rm(token_file; force=true)
-    else
-        write_private_file(token_file, state.github_token)
-    end
+    write_private_file(token_file, state.github_token)
     return nothing
 end
 
-function refresh_github_token_result!(state::AppState; verbose::Bool=false)
-    has_github_refresh_token(state) || return (success = false, reason = "no GitHub refresh token is available", retryable = false)
+"""
+    refresh_github_token_result!(state::AppState; verbose=false, refresh=GitHubAuth.refresh_access_token_result)
 
-    refresh_result = GitHubAuth.refresh_access_token_result(
-        state.github_refresh_token;
-        dangerous_mode=state.dangerous_github_auth)
-    if isnothing(refresh_result.response)
-        return (success = false, reason = refresh_result.reason, retryable = refresh_result.retryable)
-    end
+Renew the access token. If another session has already done so, use its token:
+refreshing again would invalidate it, and our own refresh token no longer works.
+"""
+function refresh_github_token_result!(state::AppState; verbose::Bool=false, refresh=GitHubAuth.refresh_access_token_result)
+    no_refresh_token = (success = false, reason = "no GitHub refresh token is available", retryable = false)
+    has_github_refresh_token(state) || return no_refresh_token
 
-    store_github_token_response!(state, refresh_result.response)
-    if verbose
-        filename = state.dangerous_github_auth ? "github_tokens_dangerous.json" : "github_tokens.json"
-        cprintln(CYAN, "   Token location: $(joinpath(state.claude_prefix, filename))")
+    return with_github_token_lock(state) do
+        previous_token = state.github_token
+        reload_github_tokens!(state)
+        if state.github_token != previous_token && has_fresh_github_token(state)
+            write_sandbox_github_token(state)
+            return (success = true, reason = "", retryable = true)
+        end
+        has_github_refresh_token(state) || return no_refresh_token
+
+        refresh_result = refresh(state.github_refresh_token; dangerous_mode=state.dangerous_github_auth)
+        if isnothing(refresh_result.response)
+            return (success = false, reason = refresh_result.reason, retryable = refresh_result.retryable)
+        end
+
+        store_github_token_response!(state, refresh_result.response)
+        if verbose
+            filename = state.dangerous_github_auth ? "github_tokens_dangerous.json" : "github_tokens.json"
+            cprintln(CYAN, "   Token location: $(joinpath(state.claude_prefix, filename))")
+        end
+        return (success = true, reason = "", retryable = true)
     end
-    return (success = true, reason = "", retryable = true)
 end
 
 function refresh_github_token!(state::AppState; verbose::Bool=false)
@@ -780,7 +861,6 @@ next_github_token_refresh_retry_delay(delay::Real) =
 
 function start_github_token_refresh_task!(state::AppState)
     has_github_refresh_token(state) || return nothing
-    write_sandbox_github_token(state)
 
     return @async begin
         retry_delay = GITHUB_TOKEN_REFRESH_INITIAL_RETRY_SECONDS
@@ -1464,7 +1544,7 @@ function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.
     # Bind-mount the host-refreshed GitHub token file into the sandbox. The
     # sandbox can read the current access token, but the refresh token remains
     # only in the host-side ClaudeBox settings.
-    if isfile(github_token_file(state))
+    if has_sandbox_github_token(state)
         mounts[SANDBOX_GITHUB_AUTH_DIR] = Sandbox.MountInfo(github_auth_dir(state), Sandbox.MountType.ReadOnly)
     end
 
@@ -1702,7 +1782,7 @@ rr recording inside guests via the virtual PMU).
         end
 
         github_token_section = ""
-        if isfile(github_token_file(state))
+        if has_sandbox_github_token(state)
             github_token_section = """
 
 ## GitHub Token Refresh

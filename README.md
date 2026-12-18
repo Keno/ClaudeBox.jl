@@ -109,6 +109,14 @@ By default, GitHub authentication uses minimal permissions. For broader access i
 
 ⚠️ **Warning**: This mode grants elevated permissions. Use with caution.
 
+The broader token is only given to sandboxes started with this flag, not to other
+sandboxes running at the same time.
+
+To give the sandbox no GitHub token at all, even if you have authenticated before:
+```bash
+./bin/claudebox --no-github-auth
+```
+
 ### KVM Passthrough
 
 Pass the host's `/dev/kvm` device through to the sandbox to enable hardware
@@ -186,6 +194,10 @@ The sandbox's `git` credential helper and `gh` wrapper read that token file each
 time they run, so token renewal is transparent during long sessions. This is
 wired up automatically whenever GitHub authentication is active; no
 configuration is required. The refresh token never enters the sandbox.
+
+Sandboxes started with the same permissions share one token file, because GitHub
+invalidates the previous access token on every refresh. Whichever session
+refreshes first updates it for all of them.
 
 `GITHUB_TOKEN` and `GH_TOKEN` are not set in the sandbox environment, to avoid
 accidentally leaking the token into logs or session transcripts. If another tool
