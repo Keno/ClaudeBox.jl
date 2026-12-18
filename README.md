@@ -143,6 +143,15 @@ can commit and push from the worktree):
 ./bin/claudebox --worktree-rw
 ```
 
+⚠️ **Warning**: With this flag, the sandbox can change the main repository's git
+hooks and config, which can run commands on the host the next time you use git
+there. The same is true of the `.git` directory of any workspace you mount.
+
+A directory is only mounted if it links back to the workspace, as git sets up. If
+ClaudeBox refuses to mount it after you moved the worktree, run
+`git worktree repair` in the worktree. Workspaces created with
+`--separate-git-dir` have no such link, and are not supported.
+
 ### Help
 
 ```bash

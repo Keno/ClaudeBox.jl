@@ -172,32 +172,74 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
             @test isempty(ClaudeBox.git_worktree_gitdirs(dir))
         end
 
-        # A worktree: `.git` is a file pointing at a gitdir whose `commondir`
-        # resolves to the parent repo's `.git`. Only the (outermost) common dir
-        # should be returned, since it contains the worktree gitdir.
         mktempdir() do root
-            gitdir = joinpath(root, "main", ".git", "worktrees", "wt1")
-            common = joinpath(root, "main", ".git")
-            wt = joinpath(root, "wt")
-            mkpath(gitdir)
-            mkpath(wt)
-            write(joinpath(wt, ".git"), "gitdir: $gitdir\n")
-            write(joinpath(gitdir, "commondir"), "../..\n")
-            @test ClaudeBox.git_worktree_gitdirs(wt) == [common]
-        end
+            root = realpath(root)
+            git(dir, args) = run(`git -C $dir -c user.name=Test -c user.email=test@example.com -c protocol.file.allow=always $args`)
+            function repo(name)
+                path = mkpath(joinpath(root, name))
+                git(path, `init --quiet`)
+                git(path, `commit --quiet --allow-empty -m first`)
+                return path
+            end
+            workspace(name, gitdir) = (path = mkpath(joinpath(root, name)); write(joinpath(path, ".git"), "gitdir: $gitdir\n"); path)
+            gitdirs = ClaudeBox.git_worktree_gitdirs
 
-        # A worktree whose gitdir is not nested under its common dir: both paths
-        # are returned.
-        mktempdir() do root
-            gitdir = joinpath(root, "wtmeta")
-            common = joinpath(root, "repo", ".git")
+            # For a worktree, return the main repository's `.git`, which contains
+            # the worktree's gitdir
+            main = repo("main")
+            common = joinpath(main, ".git")
             wt = joinpath(root, "wt")
-            mkpath(gitdir)
-            mkpath(common)
-            mkpath(wt)
-            write(joinpath(wt, ".git"), "gitdir: $gitdir\n")
-            write(joinpath(gitdir, "commondir"), common)
-            @test sort(ClaudeBox.git_worktree_gitdirs(wt)) == sort([gitdir, common])
+            git(main, `worktree add --quiet $wt`)
+            meta = joinpath(common, "worktrees", "wt")
+            @test gitdirs(wt) == [common]
+            # Also with relative links, and through a symlink to the workspace
+            write(joinpath(wt, ".git"), "gitdir: ../main/.git/worktrees/wt\n")
+            write(joinpath(meta, "gitdir"), "../../../../wt/.git\n")
+            @test gitdirs(wt) == [common]
+            symlink(wt, joinpath(root, "wt-link"))
+            @test gitdirs(joinpath(root, "wt-link")) == [common]
+
+            # For a submodule, return its gitdir
+            super = repo("super")
+            git(super, `submodule --quiet add $main sub`)
+            @test gitdirs(joinpath(super, "sub")) == [joinpath(super, ".git", "modules", "sub")]
+            # This moves `core.worktree` to another file
+            git(joinpath(super, "sub"), `sparse-checkout set dir`)
+            @test isfile(joinpath(super, ".git", "modules", "sub", "config.worktree"))
+            @test gitdirs(joinpath(super, "sub")) == [joinpath(super, ".git", "modules", "sub")]
+
+            # A separate git directory has no link back to the workspace
+            git(root, `clone --quiet --separate-git-dir=$root/separate $main separate-wt`)
+            @test isempty(gitdirs(joinpath(root, "separate-wt")))
+
+            # A sandbox can write to the workspace, so `.git` may name anything
+            secret = mkpath(joinpath(root, "secret"))
+            @test isempty(gitdirs(workspace("evil1", secret)))
+            @test isempty(gitdirs(workspace("evil2", "/")))
+            @test isempty(gitdirs(workspace("evil3", common)))
+            @test isempty(gitdirs(workspace("evil4", meta)))  # another workspace's
+            @test isempty(gitdirs(workspace("evil5", joinpath(super, ".git", "modules", "sub"))))
+
+            # A fake gitdir inside the workspace must not expose what is outside
+            evil = workspace("worktrees", joinpath(root, "worktrees", "fake"))
+            mkpath(joinpath(evil, "fake"))
+            write(joinpath(evil, "fake", "gitdir"), joinpath(evil, ".git"))
+            @test isempty(gitdirs(evil))
+
+            # With --worktree-rw a sandbox can also write to the main `.git`
+            write(joinpath(meta, "commondir"), secret)
+            @test gitdirs(wt) == [common]
+            forged = mkpath(joinpath(common, "forged"))
+            write(joinpath(forged, "gitdir"), joinpath(wt, ".git"))
+            write(joinpath(forged, "commondir"), secret)
+            write(joinpath(wt, ".git"), "gitdir: $forged\n")
+            @test isempty(gitdirs(wt))
+            symlink(secret, joinpath(common, "link"))
+            write(joinpath(wt, ".git"), "gitdir: $common/link\n")
+            @test isempty(gitdirs(wt))
+            symlink(joinpath(common, "worktrees"), joinpath(secret, "worktrees"))
+            write(joinpath(wt, ".git"), "gitdir: $secret/worktrees/wt\n")
+            @test isempty(gitdirs(wt))
         end
     end
 
@@ -560,13 +602,13 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
         # A workspace that is a git worktree gets its external common dir
         # mounted read-only by default, and read-write with --worktree-rw.
         mktempdir() do root
-            gitdir = joinpath(root, "main", ".git", "worktrees", "wt1")
-            common = joinpath(root, "main", ".git")
+            root = realpath(root)
+            main = joinpath(root, "main")
+            common = joinpath(main, ".git")
             wt = joinpath(root, "wt")
-            mkpath(gitdir)
-            mkpath(wt)
-            write(joinpath(wt, ".git"), "gitdir: $gitdir\n")
-            write(joinpath(gitdir, "commondir"), "../..\n")
+            run(`git init --quiet $main`)
+            run(`git -C $main -c user.name=Test -c user.email=test@example.com commit --quiet --allow-empty -m first`)
+            run(`git -C $main worktree add --quiet $wt`)
 
             state_ro = ClaudeBox.initialize_state(wt)
             config_ro = ClaudeBox.create_sandbox_config(state_ro)

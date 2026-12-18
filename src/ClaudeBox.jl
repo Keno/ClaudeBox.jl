@@ -45,43 +45,74 @@ function lexists(path::AbstractString)
     return ispath(lstat(path))
 end
 
-# When the workspace is a git worktree, its top-level `.git` is a file of the
-# form `gitdir: /path/to/mainrepo/.git/worktrees/<name>` rather than a
-# directory. That gitdir (and the shared "common dir" it links to) live outside
-# the workspace, so git operations fail inside the sandbox unless those paths
-# are made available at their original locations. This returns the host paths
-# that need to be mounted (the common dir and, if separate, the worktree
-# gitdir), or an empty vector if the workspace is not a git worktree.
+"""
+    git_worktree_gitdirs(work_dir)
+
+When the workspace is a git worktree, its top-level `.git` is a file of the form
+`gitdir: /path/to/mainrepo/.git/worktrees/<name>` rather than a directory. Git
+needs that gitdir, and the main repository's `.git` that contains it, at their
+original locations. Return the host paths to mount: the main `.git` for a worktree,
+the gitdir for a submodule, or nothing if the workspace is neither.
+
+The sandbox can write to the workspace, and so can make `.git` name any directory.
+Only accept one that links back to this workspace, as git sets up, since a sandbox
+cannot add that link to a directory it has no access to. With `--worktree-rw` it can
+also write to the main `.git`, so do not trust `commondir` in there either: derive
+the path from where git always puts worktrees.
+"""
 function git_worktree_gitdirs(work_dir::AbstractString)
     dotgit = joinpath(work_dir, ".git")
     isfile(dotgit) || return String[]
-    content = try
-        read(dotgit, String)
-    catch
-        return String[]
+    try
+        m = match(r"^gitdir:\s*(.+?)\s*$"m, read(dotgit, String))
+        m === nothing && return String[]
+        # `abspath` also resolves any `..`; strip the trailing slash that can leave
+        gitdir = String(rstrip(abspath(joinpath(work_dir, m.captures[1])), '/'))
+        isdir(gitdir) || return String[]
+
+        # Compare resolved paths, so that symlinks cannot mislead the checks
+        real_work_dir = realpath(work_dir)
+        real_gitdir = realpath(gitdir)
+        # Already available in the sandbox
+        startswith(real_gitdir * "/", real_work_dir * "/") && return String[]
+
+        is_worktree = git_backlink(joinpath(real_gitdir, "gitdir")) == joinpath(real_work_dir, ".git")
+        if is_worktree && basename(dirname(real_gitdir)) == "worktrees"
+            common = dirname(dirname(gitdir))
+            real_common = dirname(dirname(real_gitdir))
+            if realpath(common) == real_common && isfile(joinpath(real_common, "HEAD")) && isdir(joinpath(real_common, "objects"))
+                return [common]
+            end
+        elseif submodule_worktree(real_gitdir) == real_work_dir
+            return [gitdir]
+        end
+    catch e
+        e isa Union{Base.IOError, SystemError} || rethrow()
     end
-    m = match(r"^gitdir:\s*(.+?)\s*$"m, content)
-    m === nothing && return String[]
-    # Normalize by stripping any trailing slash left by `..` resolution so the
-    # containment check below and the mount paths stay clean.
-    norm(p) = (s = rstrip(String(p), '/'); isempty(s) ? "/" : s)
-    gitdir = String(strip(m.captures[1]))
-    isabspath(gitdir) || (gitdir = abspath(joinpath(work_dir, gitdir)))
-    gitdir = norm(gitdir)
-    isdir(gitdir) || return String[]
-    paths = [gitdir]
-    # The common dir holds the shared object store/refs; for a standard worktree
-    # it is the parent repo's `.git`, an ancestor of gitdir.
-    commondir_file = joinpath(gitdir, "commondir")
-    if isfile(commondir_file)
-        common = String(strip(read(commondir_file, String)))
-        isabspath(common) || (common = abspath(joinpath(gitdir, common)))
-        common = norm(common)
-        isdir(common) && push!(paths, common)
+    cprintln(YELLOW, "⚠ Not mounting the git directory named in $dotgit, as it does not link back to this workspace. If this is a worktree that was moved, run `git worktree repair` in it. Git directories made with `--separate-git-dir` are not supported.")
+    return String[]
+end
+
+# The `.git` file that a worktree's gitdir says it belongs to
+function git_backlink(file::AbstractString)
+    isfile(file) || return nothing
+    path = abspath(joinpath(dirname(file), strip(read(file, String))))
+    isdir(dirname(path)) || return nothing
+    return joinpath(realpath(dirname(path)), basename(path))
+end
+
+# The workspace that a submodule's gitdir says it belongs to
+function submodule_worktree(gitdir::AbstractString)
+    # `git sparse-checkout` moves the setting to `config.worktree`
+    for name in ("config", "config.worktree")
+        config = joinpath(gitdir, name)
+        isfile(config) || continue
+        path = readchomp(ignorestatus(`git config --file $config --no-includes --get core.worktree`))
+        isempty(path) && continue
+        path = abspath(joinpath(gitdir, path))
+        return isdir(path) ? String(rstrip(realpath(path), '/')) : nothing
     end
-    # Drop any path nested inside another candidate (keep the outermost), so we
-    # don't create redundant overlapping mounts.
-    return filter(p -> !any(q -> q != p && startswith(p, rstrip(q, '/') * "/"), paths), paths)
+    return nothing
 end
 
 # Read a single value (e.g. "user.name") from the host's git config, letting git
