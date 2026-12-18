@@ -1342,9 +1342,8 @@ function setup_environment!(state::AppState)
                 # since adding the first channel sets it, and the user may have changed it.
                 new_depot && run(exe, config, `/opt/juliaup/bin/juliaup default nightly`)
 
-                # Install the General registry using nightly Julia. The BB2 toolchain's
-                # LD_LIBRARY_PATH would make Julia's `zstd` load an incompatible library.
-                run(exe, config, `/usr/bin/env -u LD_LIBRARY_PATH /opt/juliaup/bin/julia +nightly -e "using Pkg; Pkg.Registry.add(\"General\")"`)
+                # Install the General registry using nightly Julia
+                run(exe, config, `/opt/juliaup/bin/julia +nightly -e "using Pkg; Pkg.Registry.add(\"General\")"`)
 
                 touch(julia_setup_marker(state))
 
@@ -1703,8 +1702,18 @@ function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.
 
     # Add the environment and mounts of the BB2 toolchain
     env, source_trees = toolchain_source_trees(env)
-    for (idx, (prefix, _)) in enumerate(source_trees)
-        mounts[prefix] = Sandbox.MountInfo(toolchain_tree_dir(state.toolchain_dir, idx, prefix), Sandbox.MountType.Overlayed)
+    for (idx, (prefix, sources)) in enumerate(source_trees)
+        tree_dir = toolchain_tree_dir(state.toolchain_dir, idx, prefix)
+        mounts[prefix] = Sandbox.MountInfo(tree_dir, Sandbox.MountType.Overlayed)
+
+        # BB2 sets no `LD_LIBRARY_PATH`, but generates an `ld.so.cache` to be layered onto
+        # the `/etc` of the rootfs. Leave it out, and C++ programs still compile, and yet
+        # none will start: the rootfs's own libstdc++ is older than the one they ask for.
+        loader_config = BinaryBuilderToolchains.LOADER_CONFIG_DIR
+        if any(source -> source_target(source) == loader_config, sources)
+            layers = [joinpath(tree_dir, loader_config), joinpath(mounts["/"].host_path, "etc")]
+            mounts["/etc"] = Sandbox.MountInfo(layers, Sandbox.MountType.Overlayed)
+        end
     end
 
     # https://github.com/JuliaLang/NetworkOptions.jl/issues/41

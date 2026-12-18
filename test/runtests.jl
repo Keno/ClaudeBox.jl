@@ -1043,6 +1043,23 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
 
         # The toolchain provides Git, Make, GCC, Binutils, etc. through the BB2 toolchain
         # These are mounted at runtime in /opt/bb2-* directories in the sandbox
+        output = IOBuffer()
+        config = ClaudeBox.create_sandbox_config(state; stdout=output, stderr=output)
+        # It would take precedence over the libraries that Julia and others come with
+        @test !haskey(config.env, "LD_LIBRARY_PATH")
+        # Programs need the toolchain's libstdc++, which is newer than that of the rootfs
+        script = """
+            cd /tmp
+            printf '#include <iostream>\\nint main() { std::cout << 1.5 << std::endl; }' > a.cc
+            g++ a.cc -o a && ./a && ldd ./a
+            """
+        ran = Sandbox.with_executor() do exe
+            success(run(exe, config, ignorestatus(`/bin/bash -c $script`)))
+        end
+        output = String(take!(output))
+        @test ran
+        @test startswith(output, "1.5\n")
+        @test contains(output, "libstdc++.so.6 => /opt/bb2-tools/")
     end
 
     @testset "CLI Command Validation" begin
