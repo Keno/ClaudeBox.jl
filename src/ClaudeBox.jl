@@ -1508,7 +1508,9 @@ function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.
         "GEMINI_API_KEY" => get(ENV, "GEMINI_API_KEY", ""),
         "OPENAI_API_KEY" => get(ENV, "OPENAI_API_KEY", ""),
         "GROQ_API_KEY" => get(ENV, "GROQ_API_KEY", ""),
-        "GITHUB_TOKEN" => state.github_token,
+        # GITHUB_TOKEN/GH_TOKEN are deliberately not set: `git` and `gh` read
+        # SANDBOX_GITHUB_TOKEN_FILE on demand, so the token stays out of the
+        # environment of every other process in the session.
         "TERM" => get(ENV, "TERM", "xterm-256color"),
         "TERMINFO" => "/lib/terminfo",
         "LANG" => "C.UTF-8",
@@ -1733,10 +1735,6 @@ EOF"`)
 # Claude Sandbox environment
 export PS1="\\[\\033[32m\\][sandbox]\\[\\033[0m\\] \\w \\\$ "
 export PATH="$SANDBOX_PATH"
-if [ -s "$SANDBOX_GITHUB_TOKEN_FILE" ]; then
-    export GITHUB_TOKEN="\$(cat "$SANDBOX_GITHUB_TOKEN_FILE" 2>/dev/null)"
-    export GH_TOKEN="\$GITHUB_TOKEN"
-fi
 
 # Helpful aliases
 alias ll='ls -la'

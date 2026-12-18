@@ -187,6 +187,10 @@ time they run, so token renewal is transparent during long sessions. This is
 wired up automatically whenever GitHub authentication is active; no
 configuration is required. The refresh token never enters the sandbox.
 
+`GITHUB_TOKEN` and `GH_TOKEN` are not set in the sandbox environment, to avoid
+accidentally leaking the token into logs or session transcripts. If another tool
+needs one, pass it explicitly, e.g. `GITHUB_TOKEN="$(gh auth token)" some-tool`.
+
 ## How It Works
 
 1. Uses Sandbox.jl to create isolated Linux namespace containers

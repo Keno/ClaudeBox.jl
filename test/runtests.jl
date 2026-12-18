@@ -370,6 +370,13 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
         mounts = config.mounts
         @test haskey(mounts, "/root/.gitconfig")
         @test mounts["/root/.gitconfig"].host_path == gitconfig_path
+
+        # The GitHub token must only be exposed via the token file, not the environment
+        state.github_token = "test-token"
+        env = ClaudeBox.create_sandbox_config(state).env
+        @test !haskey(env, "GITHUB_TOKEN")
+        @test !haskey(env, "GH_TOKEN")
+        @test !any(contains("test-token"), values(env))
     end
 
     @testset "Host git config identity" begin
