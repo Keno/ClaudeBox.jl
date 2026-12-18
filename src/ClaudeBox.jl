@@ -717,16 +717,31 @@ function store_github_token_response!(state::AppState, response::GitHubAuth.Acce
     return nothing
 end
 
+"""
+    write_private_file(path::String, content::String)
+
+Atomically replace `path` with `content`, readable only by the current user.
+`mktemp` creates the file with mode 0600, so unlike a `write` followed by a
+`chmod`, the content is never exposed to other users.
+"""
+function write_private_file(path::String, content::String)
+    tmp, io = mktemp(dirname(path))
+    try
+        write(io, content)
+    finally
+        close(io)
+    end
+    mv(tmp, path; force=true)
+    return nothing
+end
+
 function write_sandbox_github_token(state::AppState)
     token_file = github_token_file(state)
     mkpath(dirname(token_file))
     if isempty(state.github_token)
         rm(token_file; force=true)
     else
-        tmp = tempname(dirname(token_file))
-        write(tmp, state.github_token)
-        chmod(tmp, 0o600)
-        mv(tmp, token_file; force=true)
+        write_private_file(token_file, state.github_token)
     end
     return nothing
 end
@@ -864,10 +879,18 @@ function save_github_tokens(claude_prefix::String, access_token::String, refresh
     )
 
     # Save to the appropriate file
-    write(token_file, JSON.json(all_tokens[key]))
+    write_private_file(token_file, JSON.json(all_tokens[key]))
 end
 
 function load_github_tokens(claude_prefix::String, dangerous_mode::Bool=false)
+    # Older versions saved these with umask-dependent permissions
+    for fname in ("github_tokens.json", "github_tokens_dangerous.json")
+        fpath = joinpath(claude_prefix, fname)
+        if isfile(fpath) && (filemode(fpath) & 0o077) != 0
+            chmod(fpath, 0o600)
+        end
+    end
+
     # Use different files for normal vs dangerous mode
     filename = dangerous_mode ? "github_tokens_dangerous.json" : "github_tokens.json"
     token_file = joinpath(claude_prefix, filename)

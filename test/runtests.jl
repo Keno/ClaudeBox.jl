@@ -293,6 +293,18 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
             @test tokens.refresh_token == "refresh"
             @test tokens.expires_at == 1234.5
 
+            # Saved tokens are private, including files left by older versions
+            saved = joinpath(token_dir, "github_tokens.json")
+            saved_dangerous = joinpath(token_dir, "github_tokens_dangerous.json")
+            @test (filemode(saved) & 0o777) == 0o600
+            write(saved_dangerous, "{}")
+            chmod(saved, 0o664)
+            chmod(saved_dangerous, 0o664)
+            @test ClaudeBox.load_github_tokens(token_dir).refresh_token == "refresh"
+            @test (filemode(saved) & 0o777) == 0o600
+            @test (filemode(saved_dangerous) & 0o777) == 0o600
+            @test sort(readdir(token_dir)) == ["github_tokens.json", "github_tokens_dangerous.json"]
+
             ClaudeBox.write_github_auth_helpers!(state)
             credential_helper = joinpath(state.build_tools_dir, "bin", "git-credential-gh")
             gh_wrapper = joinpath(state.build_tools_dir, "bin", "gh")
