@@ -172,9 +172,11 @@ When you run the app, you'll enter a sandboxed environment where:
 
 If you have a repository named `.claude_sandbox` in your GitHub account, ClaudeBox will automatically:
 
-1. Clone or update the repository on each launch
+1. Clone or update the repository on each launch (from inside the sandbox, so its git hooks and config never run on the host). Sandboxes started with `--dangerous-github-auth` use a separate clone.
 2. Mount it at `/root/.claude_sandbox` in the sandbox
 3. Reference any `CLAUDE_SANDBOX.md` file in the default Claude instructions
+
+With `--no-github-auth`, the copy from the last launch is mounted read-only instead.
 
 This allows you to maintain personal configurations, custom instructions, or project templates that Claude will have access to in every session.
 

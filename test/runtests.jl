@@ -373,6 +373,10 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
             @test ClaudeBox.github_auth_dir(standard) != ClaudeBox.github_auth_dir(dangerous)
             @test ClaudeBox.has_sandbox_github_token(standard)
 
+            # Neither can plant git hooks in the other's clone of .claude_sandbox
+            @test ClaudeBox.claude_sandbox_repo_dir(standard) == joinpath(dir, "claude_sandbox_repo")
+            @test ClaudeBox.claude_sandbox_repo_dir(dangerous) == joinpath(dir, "claude_sandbox_repo_dangerous")
+
             # A leftover token file is not given to --no-github-auth or to an
             # unauthenticated session
             @test !ClaudeBox.has_sandbox_github_token(session(no_auth=true))
@@ -420,42 +424,33 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
         @test ClaudeBox._main(["--no-github-auth", "--dangerous-github-auth"]) == 1
     end
 
-    @testset "GitHub repo clone does not record token" begin
+    @testset ".claude_sandbox sync command" begin
         mktempdir() do dir
             origin = joinpath(dir, "origin")
-            clone = joinpath(dir, "clone")
+            clone = mkpath(joinpath(dir, "clone"))
             run(`git init --quiet $origin`)
             commit(msg) = run(`git -C $origin -c user.name=Test -c user.email=test@example.com commit --quiet --allow-empty -m $msg`)
+            subject() = readchomp(`git -C $clone log -1 --format=%s`)
+            sync = ClaudeBox.claude_sandbox_sync_cmd(origin, clone)
+
             commit("first")
+            run(sync)
+            @test subject() == "first"
 
-            ClaudeBox.run_github_git(`clone --quiet $origin $clone`, "test-token")
-            config_file = joinpath(clone, ".git", "config")
-            @test !occursin("test-token", read(config_file, String))
-            @test !occursin("credential", read(config_file, String))
-
-            # Updating cleans up clones that did record a token
+            # Updating cleans up clones in which older versions recorded a token
             run(`git -C $clone remote set-url origin https://old-token@github.com/test/.claude_sandbox.git`)
             run(`git -C $clone config credential.helper store`)
             commit("second")
-            ClaudeBox.update_github_repo(clone, origin, "test-token")
-            @test readchomp(`git -C $clone log -1 --format=%s`) == "second"
+            run(sync)
+            @test subject() == "second"
             @test readchomp(`git -C $clone remote get-url origin`) == origin
-            @test !occursin("token", read(config_file, String))
-            @test !occursin("credential", read(config_file, String))
+            config = read(joinpath(clone, ".git", "config"), String)
+            @test !occursin("token", config)
+            @test !occursin("credential", config)
 
-            # The token is supplied to github.com only, and not shown on failure
-            fill(host) = (query = joinpath(dir, "query"); out = joinpath(dir, "out");
-                write(query, "protocol=https\nhost=$host\n\n");
-                open(out, "w") do io
-                    redirect_stdio(stdin=query, stdout=io, stderr=devnull) do
-                        ClaudeBox.run_github_git(`credential fill`, "test-token")
-                    end
-                end;
-                read(out, String))
-            @test occursin("password=test-token", fill("github.com"))
-            err = try fill("example.com") catch e; e end
-            @test err isa ProcessFailedException
-            @test !occursin("test-token", sprint(showerror, err))
+            # Failures are reported
+            rm(origin; recursive=true)
+            @test !success(sync)
         end
     end
 
@@ -518,6 +513,19 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
             end
             state.no_github_auth = true
             @test token_mount(state) === nothing
+
+            # Without a token, .claude_sandbox is the last synced copy, read-only
+            repo_mount(state) = get(ClaudeBox.create_sandbox_config(state).mounts, "/root/.claude_sandbox", nothing)
+            state.github_token = ""
+            ClaudeBox.handle_claude_sandbox_repo!(state)
+            @test repo_mount(state) === nothing
+            repo = ClaudeBox.claude_sandbox_repo_dir(state)
+            mkpath(joinpath(repo, ".git"))
+            ClaudeBox.handle_claude_sandbox_repo!(state)
+            @test repo_mount(state).host_path == realpath(repo)
+            @test repo_mount(state).type == ClaudeBox.Sandbox.MountType.ReadOnly
+            state.github_token = "test-token"
+            @test repo_mount(state).type == ClaudeBox.Sandbox.MountType.ReadWrite
         end
     end
 

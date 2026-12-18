@@ -308,10 +308,7 @@ function _main(args::Vector{String})::Cint
     # Setup environment
     setup_environment!(state)
 
-    # Handle .claude_sandbox repository if authenticated
-    if !isempty(state.github_token)
-        handle_claude_sandbox_repo!(state)
-    end
+    handle_claude_sandbox_repo!(state)
 
     # Keep a reference to the host refresh task while run_sandbox blocks.
     github_refresh_task = start_github_token_refresh_task!(state)
@@ -641,33 +638,47 @@ function reset_julia()
 end
 
 """
-    run_github_git(args::Cmd, token::String)
+    claude_sandbox_sync_cmd(clone_url, dir="/root/.claude_sandbox")
 
-Run `git` on the host, authenticating to github.com with `token`. The token is
-passed through the environment to a one-shot credential helper, so it is never
-written to a git config or credential file, nor visible in the command line. It
-is set with `withenv` rather than `addenv` because a failed `Cmd` prints its own
-environment in the error message.
+Command that clones `clone_url` into `dir`, or updates it if already cloned. Only
+run this inside the sandbox: `dir` is writable there, and git runs hooks and other
+commands configured in the repository.
 """
-function run_github_git(args::Cmd, token::String)
-    helper = "!f() { test \"\$1\" = get && echo username=x-access-token && echo \"password=\$CLAUDEBOX_GIT_TOKEN\"; }; f"
-    withenv("CLAUDEBOX_GIT_TOKEN" => token, "GIT_TERMINAL_PROMPT" => "0") do
-        # The empty helper discards any helpers configured on the host
-        run(`git -c credential.helper= -c credential.https://github.com.helper=$helper $args`)
-    end
+function claude_sandbox_sync_cmd(clone_url::String, dir::String="/root/.claude_sandbox")
+    script = raw"""
+    export GIT_TERMINAL_PROMPT=0
+    cd "$2" || exit 1
+    if [ -d .git ]; then
+        # Older versions saved a token in the origin URL, and a credential helper
+        git remote set-url origin "$1"
+        git config --unset-all credential.helper
+        exec git pull --quiet
+    else
+        exec git clone --quiet "$1" .
+    fi
+    """
+    return `/bin/sh -c $script sh $clone_url $dir`
 end
 
-function update_github_repo(repo_dir::String, clone_url::String, token::String)
-    # Clones made by older versions have a token embedded in the origin URL and a
-    # `store` credential helper configured; remove both.
-    run(`git -C $repo_dir remote set-url origin $clone_url`)
-    run(ignorestatus(`git -C $repo_dir config --unset-all credential.helper`))
-    run_github_git(`-C $repo_dir pull --quiet`, token)
-    return nothing
-end
+# Each auth mode has its own clone: sandboxes can write to it, including its `.git`, and
+# a hook planted there by one with the standard token must not run in one with the
+# dangerous token.
+claude_sandbox_repo_dir(state::AppState) =
+    joinpath(state.claude_prefix, state.dangerous_github_auth ? "claude_sandbox_repo_dangerous" : "claude_sandbox_repo")
 
 function handle_claude_sandbox_repo!(state::AppState)
+    repo_dir = claude_sandbox_repo_dir(state)
+
+    # Syncing needs a token. Without one, use the last synced copy, if any.
+    if isempty(state.github_token)
+        state.claude_sandbox_dir = isdir(joinpath(repo_dir, ".git")) ? repo_dir : nothing
+        return
+    end
+
     cprintln(BLUE, "Checking for .claude_sandbox repository...")
+
+    # Older versions could leave a copy of the token here
+    rm(joinpath(state.claude_prefix, "git-credentials"); force=true)
 
     repo_info = GitHubAuth.check_claude_sandbox_repo(state.github_token)
     if isnothing(repo_info)
@@ -677,38 +688,30 @@ function handle_claude_sandbox_repo!(state::AppState)
 
     cprintln(GREEN, "✓ Found .claude_sandbox repository for $(repo_info.username)")
 
-    # Create directory for the repo
-    sandbox_repo_dir = joinpath(state.claude_prefix, "claude_sandbox_repo")
+    # Set this first, so that the directory is mounted for the sync
+    state.claude_sandbox_dir = mkpath(repo_dir)
 
-    # Clone or update the repository
-    if isdir(joinpath(sandbox_repo_dir, ".git"))
-        # Repository exists, update it
-        cprintln(YELLOW, "  Updating .claude_sandbox repository...")
-        try
-            # Older versions could leave a copy of the token here
-            rm(joinpath(state.claude_prefix, "git-credentials"); force=true)
-            update_github_repo(sandbox_repo_dir, repo_info.clone_url, state.github_token)
-            cprintln(GREEN, "  ✓ Repository updated")
-        catch e
-            cprintln(YELLOW, "  ⚠ Failed to update repository: $e")
+    cprintln(YELLOW, "  Syncing .claude_sandbox repository...")
+    synced = try
+        config = create_sandbox_config(state)
+        Sandbox.with_executor() do exe
+            success(run(exe, config, ignorestatus(claude_sandbox_sync_cmd(repo_info.clone_url))))
         end
-    else
-        # Clone the repository
-        cprintln(YELLOW, "  Cloning .claude_sandbox repository...")
-        try
-            mkpath(dirname(sandbox_repo_dir))
-
-            run_github_git(`clone --quiet $(repo_info.clone_url) $sandbox_repo_dir`, state.github_token)
-
-            cprintln(GREEN, "  ✓ Repository cloned")
-        catch e
-            cprintln(RED, "  ✗ Failed to clone repository: $e")
-            state.claude_sandbox_dir = nothing
-            return
-        end
+    catch e
+        e isa InterruptException && rethrow()
+        cprintln(YELLOW, "  ⚠ $(sprint(showerror, e))")
+        false
     end
 
-    state.claude_sandbox_dir = sandbox_repo_dir
+    if synced
+        cprintln(GREEN, "  ✓ Repository synced")
+    elseif isempty(readdir(state.claude_sandbox_dir))
+        cprintln(RED, "  ✗ Failed to clone repository")
+        state.claude_sandbox_dir = nothing
+    else
+        cprintln(YELLOW, "  ⚠ Failed to update repository; using the existing copy")
+    end
+    return
 end
 
 # Directory holding the access token for the sandboxes to read. All sandboxes with
@@ -1538,7 +1541,10 @@ function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.
 
     # Add claude_sandbox repository if available
     if !isnothing(state.claude_sandbox_dir) && isdir(state.claude_sandbox_dir)
-        mounts["/root/.claude_sandbox"] = Sandbox.MountInfo(state.claude_sandbox_dir, Sandbox.MountType.ReadWrite)
+        # Read-only without a token: otherwise the sandbox could plant a git hook
+        # that a later one, which does have a token, would run when syncing.
+        mount_type = isempty(state.github_token) ? Sandbox.MountType.ReadOnly : Sandbox.MountType.ReadWrite
+        mounts["/root/.claude_sandbox"] = Sandbox.MountInfo(state.claude_sandbox_dir, mount_type)
     end
 
     # Bind-mount the host-refreshed GitHub token file into the sandbox. The
