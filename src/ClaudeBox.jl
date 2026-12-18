@@ -619,9 +619,10 @@ function build_cli_command(state::AppState, extra_args::Vector{String}=String[];
     cli_executable = if use_full_path
         if state.use_gemini || state.use_codex
             "/opt/npm/bin/$cli_name"
+        elseif state.use_opencode
+            "/root/.opencode/bin/$cli_name"
         else
-            # claude and opencode are found via PATH (native installs)
-            cli_name
+            "/root/.local/bin/$cli_name"
         end
     else
         cli_name
