@@ -90,6 +90,8 @@ Clear all cached data and reinstall:
 ./bin/claudebox --reset
 ```
 
+This keeps the tool versions that running sandboxes are using.
+
 Reset only the Julia depot (packages and registries):
 ```bash
 ./bin/claudebox --reset-julia
@@ -221,6 +223,17 @@ needs one, pass it explicitly, e.g. `GITHUB_TOKEN="$(gh auth token)" some-tool`.
 3. Stores persistent data in Julia scratch spaces
 4. Mounts your working directory into the sandbox
 5. Runs claude-code or bash in the isolated environment
+
+### Tool Versions
+
+Each version of the tools (Node.js, `gh`, the build tools, the compiler toolchain, ...)
+is deployed into its own directory, which is never modified afterwards. A running
+sandbox keeps the versions it started with, even if you update ClaudeBox and start
+another one. Restart a sandbox to get the new versions.
+
+Old versions are deleted automatically once they have not been used for 14 days, unless
+that would free no space because their files are still shared with installed Julia
+artifacts. Running `Pkg.gc()` removes those artifacts when nothing else uses them.
 
 ## Troubleshooting
 

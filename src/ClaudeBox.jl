@@ -1,8 +1,11 @@
 module ClaudeBox
 
+using Pkg
 using Sandbox
 using JLLPrefixes
+using JLLPrefixes: flatten_artifact_paths
 using BinaryBuilder2
+using BinaryBuilder2: BinaryBuilderSources
 using BinaryBuilderToolchains
 using BinaryBuilderToolchains: HostToolsToolchain
 using Scratch
@@ -10,10 +13,10 @@ using JSON
 using HTTP
 using FileWatching.Pidfile: mkpidlock
 using REPL.Terminals: raw!, TTYTerminal
-using SHA: sha256
 
 include("github_auth.jl")
 using .GitHubAuth
+include("tool_versions.jl")
 
 
 # Terminal colors
@@ -27,6 +30,8 @@ const BOLD = "\033[1m"
 
 # Constants
 const TOOLS_SCRATCH_KEY = "claude_code_sandbox_tools"
+# Separate from the above, in which older versions of ClaudeBox delete things
+const TOOL_VERSIONS_SCRATCH_KEY = "claude_code_sandbox_tool_versions"
 const CLAUDE_SCRATCH_KEY = "claude_code_sandbox_settings"
 const JULIA_DEPOT_SCRATCH_KEY = "claude_code_sandbox_julia_depot"
 const VERSION = "1.0.0"
@@ -129,10 +134,13 @@ end
 
 mutable struct AppState
     tools_prefix::String
+    tool_versions_prefix::String
+    tool_locks::Vector{File}  # Keep the versions in use from being cleaned up
     claude_prefix::String
     julia_depot_prefix::String
-    nodejs_dir::String
     npm_dir::String
+    # These are empty until set by `deploy_tools!`
+    nodejs_dir::String
     gh_cli_dir::String
     build_tools_dir::String
     toolchain_dir::String
@@ -470,7 +478,8 @@ function print_help()
         -w, --work-dir DIR  Directory to mount as /workspace (default: current)
         --preserve          Mount directory at same path as parent instead of /workspace
         --profile NAME      Separate Claude Code login/settings under a named profile
-        --reset             Reset tools (Node.js, npm, git, gh) but keep Claude settings
+        --reset             Reset tools (Node.js, npm, git, gh) but keep Claude settings.
+                            Keeps tool versions that running sandboxes are using
         --reset-all         Reset everything including Claude settings
         --reset-julia       Reset Julia depot only (packages and registries)
         --no-github-auth    Skip GitHub authentication, and give the sandbox no
@@ -532,15 +541,11 @@ function initialize_state(work_dir::String, claude_args::Vector{String}=String[]
     end
 
     tools_prefix = @get_scratch!(TOOLS_SCRATCH_KEY)
+    tool_versions_prefix = @get_scratch!(TOOL_VERSIONS_SCRATCH_KEY)
     claude_prefix = @get_scratch!(CLAUDE_SCRATCH_KEY)
     julia_depot_prefix = @get_scratch!(JULIA_DEPOT_SCRATCH_KEY)
 
-    nodejs_dir = joinpath(tools_prefix, "nodejs")
     npm_dir = joinpath(tools_prefix, "npm")
-    gh_cli_dir = joinpath(tools_prefix, "gh_cli")
-    build_tools_dir = joinpath(tools_prefix, "build_tools")
-    toolchain_dir = joinpath(tools_prefix, "toolchain")
-    juliaup_dir = joinpath(tools_prefix, "juliaup")
     julia_dir = joinpath(julia_depot_prefix, "depot")
     claude_profile_dir = isnothing(claude_profile) ? claude_prefix : joinpath(claude_prefix, "profiles", claude_profile)
     claude_home_dir = joinpath(claude_profile_dir, "claude_home")
@@ -551,7 +556,7 @@ function initialize_state(work_dir::String, claude_args::Vector{String}=String[]
     local_dir = joinpath(claude_prefix, "local")  # For native claude/opencode at ~/.local
 
     # Ensure directories exist, otherwise the mount will fail
-    for dir in (nodejs_dir, npm_dir, gh_cli_dir, build_tools_dir, toolchain_dir, juliaup_dir, julia_dir, claude_home_dir, gemini_home_dir, opencode_home_dir, codex_home_dir, local_dir)
+    for dir in (npm_dir, julia_dir, claude_home_dir, gemini_home_dir, opencode_home_dir, codex_home_dir, local_dir)
         mkpath(dir)
     end
 
@@ -586,7 +591,7 @@ function initialize_state(work_dir::String, claude_args::Vector{String}=String[]
         load_github_tokens(claude_prefix, dangerous_github_auth)
     end
 
-    return AppState(tools_prefix, claude_prefix, julia_depot_prefix, nodejs_dir, npm_dir, gh_cli_dir, build_tools_dir, toolchain_dir, juliaup_dir, julia_dir, claude_profile, claude_home_dir, claude_json_path, gemini_home_dir, opencode_home_dir, codex_home_dir, local_dir, work_dir, claude_installed, gemini_installed, opencode_installed, codex_installed, tokens.access_token, tokens.refresh_token, tokens.expires_at, claude_args, keep_bash, nothing, dangerous_github_auth, use_gemini, use_opencode, use_codex, preserve_path, kvm, worktree_rw, no_github_auth)
+    return AppState(tools_prefix, tool_versions_prefix, File[], claude_prefix, julia_depot_prefix, npm_dir, "", "", "", "", "", julia_dir, claude_profile, claude_home_dir, claude_json_path, gemini_home_dir, opencode_home_dir, codex_home_dir, local_dir, work_dir, claude_installed, gemini_installed, opencode_installed, codex_installed, tokens.access_token, tokens.refresh_token, tokens.expires_at, claude_args, keep_bash, nothing, dangerous_github_auth, use_gemini, use_opencode, use_codex, preserve_path, kvm, worktree_rw, no_github_auth)
 end
 
 """
@@ -647,12 +652,22 @@ function reset_tools()
     if isdir(scratch_path)
         rm(scratch_path; recursive=true, force=true)
     end
+    tool_versions_path = @get_scratch!(TOOL_VERSIONS_SCRATCH_KEY)
+    remove_unused_tool_versions(Returns(true), tool_versions_path)
+    rm(joinpath(tool_versions_path, "resolved"); recursive=true, force=true)
+    kept = tool_versions(tool_versions_path)
+    if !isempty(kept)
+        cprintln(YELLOW, "  Kept tools that running sandboxes are using: $(join(kept, ", "))")
+    end
     cprintln(GREEN, "✓ Tools reset complete")
     println()
 end
 
 function reset_all()
     cprintln(YELLOW, "Resetting everything (tools and Claude settings)...")
+    if !isempty(tool_versions_in_use(@get_scratch!(TOOL_VERSIONS_SCRATCH_KEY)))
+        cprintln(YELLOW, "⚠ Deleting the tools and settings of sandboxes that are still running. Restart them afterwards.")
+    end
     clear_scratchspaces!(@__MODULE__)
     cprintln(GREEN, "✓ Full reset complete")
     println()
@@ -915,11 +930,15 @@ function start_github_token_refresh_task!(state::AppState)
     end
 end
 
-function write_github_auth_helpers!(state::AppState)
-    # Create a credential helper script in build_tools (after build tools are installed)
-    credential_helper_path = joinpath(state.build_tools_dir, "bin", "git-credential-gh")
-    mkpath(dirname(credential_helper_path))
-    write(credential_helper_path, """
+"""
+    github_auth_helpers()
+
+Scripts, by path in the build tools directory, that let `git` and `gh` authenticate. That
+directory is shared by sandboxes of every auth mode, so they must not depend on the mode
+and must work without a token.
+"""
+function github_auth_helpers()
+    credential_helper = """
 #!/bin/sh
 # Git credential helper. Prefers the ClaudeBox-managed token refreshed by the
 # host, falling back to the current environment and then the GitHub CLI.
@@ -944,11 +963,9 @@ case "\$1" in
         exit 0
         ;;
 esac
-""")
-    chmod(credential_helper_path, 0o755)
+"""
 
-    gh_wrapper_path = joinpath(state.build_tools_dir, "bin", "gh")
-    write(gh_wrapper_path, """
+    gh_wrapper = """
 #!/bin/sh
 # Keep gh using the latest host-refreshed token.
 if [ -s $SANDBOX_GITHUB_TOKEN_FILE ]; then
@@ -959,9 +976,9 @@ if [ -s $SANDBOX_GITHUB_TOKEN_FILE ]; then
     fi
 fi
 exec /opt/gh_cli/bin/gh "\$@"
-""")
-    chmod(gh_wrapper_path, 0o755)
-    return nothing
+"""
+
+    return ["bin/git-credential-gh" => credential_helper, "bin/gh" => gh_wrapper]
 end
 
 function save_github_tokens(claude_prefix::String, access_token::String, refresh_token::Union{String, Nothing}=nothing, dangerous_mode::Bool=false; expires_at::Union{Real, Nothing}=nothing)
@@ -1042,15 +1059,15 @@ function tools_project_dir(tools_prefix::AbstractString, source::AbstractString=
     project_file = joinpath(source, "Project.toml")
     manifest_file = Base.project_file_manifest_path(project_file)
     files = isnothing(manifest_file) ? [project_file] : [project_file, manifest_file]
-    contents = [basename(file) => read(file, String) for file in files]
+    contents = [x for file in files for x in (basename(file), read(file, String))]
 
     copies = mkpath(joinpath(tools_prefix, "tools_projects"))
-    dir = joinpath(copies, bytes2hex(sha256(repr((source, contents))))[1:16])
+    dir = joinpath(copies, tool_version_key([source; contents]))
     isdir(dir) && return dir
 
     # Rename it into place once complete, as another launch may be doing the same
     staging = mktempdir(copies; prefix=".staging-")
-    for (name, content) in contents
+    for (name, content) in Iterators.partition(contents, 2)
         write(joinpath(staging, name), content)
     end
     try
@@ -1061,76 +1078,143 @@ function tools_project_dir(tools_prefix::AbstractString, source::AbstractString=
     return dir
 end
 
-"""
-    install_jll_tool(tools_prefix::String, tool_name::String, jll_name::String, bin_path::String, install_dir::String; post_install=nothing)
+jll_tools_key(artifact_paths, scripts) =
+    tool_version_key(["artifacts"; sort(artifact_paths); "scripts"; [x for script in scripts for x in script]])
 
-Install a JLL tool if it's not already installed.
-
-# Arguments
-- `tools_prefix`: Directory to keep the copy of the `tools/` project in
-- `tool_name`: Display name of the tool
-- `jll_name`: Name of the JLL package
-- `bin_path`: Full path to the binary to check for existence
-- `install_dir`: Directory to install the tool into
-- `post_install`: Optional function to run after installation
-"""
-function install_jll_tool(tools_prefix::String, tool_name::String, jll_name::String, bin_path::String, install_dir::String; post_install=nothing)
-    platform = Base.BinaryPlatforms.HostPlatform()
-    platform["target_libc"] = "glibc"
-    platform["target_arch"] = string(Base.BinaryPlatforms.arch(platform))
-    delete!(platform.tags, "julia_version")
-
-    artifact_paths = collect_artifact_paths([jll_name]; platform=platform, project_dir=tools_project_dir(tools_prefix))
-    version_marker = joinpath(install_dir, ".artifact_version")
-    artifact_fingerprint = join(sort(artifact_paths), "\n")
-
-    needs_install = !isfile(bin_path) || !isfile(version_marker)
-    if !needs_install
-        needs_install = read(version_marker, String) != artifact_fingerprint
+function deploy_jll_tools(dir::AbstractString, artifact_paths::Vector{String}, scripts)
+    # If artifacts contain the same file, the first one wins, so use a fixed order
+    artifact_paths = sort(artifact_paths)
+    deploy_artifact_paths(dir, artifact_paths)
+    for (name, content) in scripts
+        path = joinpath(dir, name)
+        mkpath(dirname(path))
+        # An existing file may be a hardlink, so writing to it would modify the artifact
+        rm(path; force=true)
+        write(path, content)
+        chmod(path, 0o755)
     end
-
-    if needs_install
-        cprintln(YELLOW, "  Installing $tool_name...")
-        if isdir(install_dir)
-            rm(install_dir; recursive=true, force=true)
-        end
-        mkpath(install_dir)
-        deploy_artifact_paths(install_dir, artifact_paths)
-        write(version_marker, artifact_fingerprint)
-
-        if !isnothing(post_install)
-            post_install()
-        end
-
-        cprintln(GREEN, "  ✓ $tool_name installed")
-        return true
-    end
-    return false
+    return artifact_paths
 end
 
 """
-    are_all_build_tools_installed(state::AppState) -> Bool
+    acquire_jll_tools!(state, group, description, jlls, platform; scripts=[])
 
-Check if all required build tools are installed in the expected locations.
+Return a directory with the contents of the given JLLs, and of `scripts`, which are pairs
+of a relative path and the content. Deploy it first if there is none for the versions in
+`tools/Project.toml`.
 """
-function are_all_build_tools_installed(state::AppState)
-    # With BB2, we only install these tools in build_tools_dir
-    # Git, Make, GCC, Binutils, Clang, LLD are provided by the BB2 toolchain
-    rg_bin = joinpath(state.build_tools_dir, "bin", "rg")
-    python_bin = joinpath(state.build_tools_dir, "bin", "python3")
-    less_bin = joinpath(state.build_tools_dir, "bin", "less")
-    ps_bin = joinpath(state.build_tools_dir, "bin", "ps")
-    curl_bin = joinpath(state.build_tools_dir, "bin", "curl")
-    jq_bin = joinpath(state.build_tools_dir, "bin", "jq")
-    cmake_bin = joinpath(state.build_tools_dir, "bin", "cmake")
-    rr_bin = joinpath(state.build_tools_dir, "bin", "rr")
-    gdb_bin = joinpath(state.build_tools_dir, "bin", "gdb")
-    lld_bin = joinpath(state.build_tools_dir, "tools", "ld.lld")
+function acquire_jll_tools!(state::AppState, group::String, description::String, jlls::Vector{String}, platform; scripts=Pair{String,String}[])
+    project_dir = tools_project_dir(state.tools_prefix)
+    resolve() = flatten_artifact_paths(collect_artifact_paths(jlls; platform, project_dir))
+    function resolve_inputs()
+        project_file = joinpath(project_dir, "Project.toml")
+        manifest_file = Base.project_file_manifest_path(project_file)
+        manifest = isnothing(manifest_file) ? "" : read(manifest_file, String)
+        # Standard libraries are resolved to the version for this version of Julia
+        return [string(Base.VERSION), triplet(platform), join(jlls, ","), read(project_file, String), manifest]
+    end
+    # Resolving uses the network, even if everything is in the manifest, so avoid doing it
+    # at every launch
+    artifact_paths = cached_resolution(resolve, resolve_inputs, state.tool_versions_prefix)
+    return acquire_tools!(state, group, description, jll_tools_key(artifact_paths, scripts)) do dir
+        # Reinstall any that were garbage collected since
+        all(isdir, artifact_paths) || resolve()
+        deploy_jll_tools(dir, artifact_paths, scripts)
+    end
+end
 
-    return isfile(rg_bin) && isfile(python_bin) && isfile(less_bin) &&
-           isfile(ps_bin) && isfile(curl_bin) && isfile(jq_bin) &&
-           isfile(cmake_bin) && isfile(rr_bin) && isfile(gdb_bin) &&
-           isfile(lld_bin)
+function acquire_tools!(deploy, state::AppState, group::String, description::String, key::String)
+    dir, lock = acquire_tool_version(state.tool_versions_prefix, group, key) do staging
+        cprintln(YELLOW, "  Installing $description...")
+        artifact_paths = deploy(staging)
+        cprintln(GREEN, "  ✓ $description installed")
+        return artifact_paths
+    end
+    push!(state.tool_locks, lock)
+    return dir
+end
+
+# The sources that make up the BB2 toolchain, by the path to mount them at. Sorted, since
+# the position of each is part of the name of its directory.
+function toolchain_source_trees(env::Dict{String,String}=Dict{String,String}())
+    source_trees = Dict{String,Vector{BinaryBuilderSources.AbstractSource}}()
+    for spec in (bb2_target_spec(), bb2_i686_target_spec())
+        env, source_trees = BinaryBuilder2.apply_toolchains(spec, env, source_trees)
+    end
+    return env, sort!(collect(source_trees); by=first)
+end
+
+# Strip leading slashes so that `joinpath()` works as expected, prefix with `idx` so that
+# we can overlay multiple disparate folders onto eachother in the sandbox, without
+# clobbering each directory on the host side.
+toolchain_tree_dir(toolchain_dir, idx, prefix) = joinpath(toolchain_dir, string(idx, "-", lstrip(prefix, '/')))
+
+# `BinaryBuilderSources.target` does not support a `GeneratedSource`
+source_target(source::BinaryBuilderSources.AbstractSource) = BinaryBuilderSources.target(source)
+source_target(source::BinaryBuilderSources.GeneratedSource) = source.ds.target
+
+# This uses `spec_hash`, which covers the versions BB2 selected and the code generating its
+# wrappers. `content_hash` would require calling `prepare` at every launch, which needs the
+# network and can take a minute once BB2's copy of the registry is over an hour old.
+# Leave out the state of that registry, since `prepare` updates it. New commits on a branch
+# that BB2 takes a JLL from are not noticed until something else changes the key.
+function toolchain_key(source_trees)
+    registries = Pkg.Registry.RegistryInstance[]
+    inputs = String[]
+    for (idx, (prefix, sources)) in enumerate(source_trees)
+        push!(inputs, string(idx), prefix, string(length(sources)))
+        for source in sources
+            push!(inputs, source_target(source), bytes2hex(BinaryBuilderSources.spec_hash(source; registries)))
+        end
+    end
+    return tool_version_key(inputs)
+end
+
+function deploy_toolchain(dir::AbstractString, source_trees)
+    artifact_paths = String[]
+    for (idx, (prefix, sources)) in enumerate(source_trees)
+        BinaryBuilderSources.prepare(sources)
+        BinaryBuilderSources.deploy(sources, toolchain_tree_dir(dir, idx, prefix))
+        for source in sources
+            source isa BinaryBuilderSources.JLLSource && append!(artifact_paths, source.artifact_paths)
+        end
+    end
+    return sort!(unique!(artifact_paths))
+end
+
+"""
+    deploy_tools!(state::AppState)
+
+Set the tool directories in `state` to ones containing the current versions, deploying
+those that don't exist yet, and keep them in use until claudebox exits.
+"""
+function deploy_tools!(state::AppState)
+    platform = Base.BinaryPlatforms.HostPlatform()
+    delete!(platform.tags, "julia_version")
+    target_platform = deepcopy(platform)
+    target_platform["target_libc"] = "glibc"
+    target_platform["target_arch"] = string(Base.BinaryPlatforms.arch(platform))
+
+    state.nodejs_dir = acquire_jll_tools!(state, "nodejs", "Node.js v22", ["NodeJS_22_jll"], target_platform)
+    state.gh_cli_dir = acquire_jll_tools!(state, "gh_cli", "GitHub CLI", ["gh_cli_jll"], target_platform)
+    state.juliaup_dir = acquire_jll_tools!(state, "juliaup", "juliaup", ["juliaup_jll"], target_platform)
+
+    # Git, Make, GCC and Binutils are provided by the BB2 toolchain
+    build_tools_jlls = ["ripgrep_jll", "Python_jll", "less_jll", "procps_jll", "CURL_jll", "jq_jll", "CMake_jll", "rr_jll", "GDB_jll", "LLD_jll"]
+    state.build_tools_dir = acquire_jll_tools!(state, "build_tools", "build tools", build_tools_jlls, platform; scripts=github_auth_helpers())
+
+    _, source_trees = toolchain_source_trees()
+    state.toolchain_dir = acquire_tools!(state, "toolchain", "BB2 toolchain", toolchain_key(source_trees)) do dir
+        deploy_toolchain(dir, source_trees)
+    end
+
+    try
+        collect_old_tool_versions(state.tool_versions_prefix)
+    catch e
+        e isa Union{Base.IOError, SystemError} || rethrow()
+        cprintln(YELLOW, "  ⚠ Failed to clean up old tool versions: $(sprint(showerror, e))")
+    end
+    return nothing
 end
 
 function bb2_target_spec()
@@ -1164,16 +1248,17 @@ function bb2_i686_target_spec()
     )
 end
 
+# Exists once the setup of the Julia depot has finished. It is next to the depot, so that
+# `--reset-julia` deletes both.
+julia_setup_marker(state::AppState) = joinpath(state.julia_depot_prefix, "setup_complete")
+
 function setup_environment!(state::AppState)
     cprintln(BLUE, "Setting up environment...")
 
     # Create directories
-    mkpath(state.nodejs_dir)
     mkpath(joinpath(state.npm_dir, "bin"))
     mkpath(joinpath(state.npm_dir, "lib"))
     mkpath(joinpath(state.npm_dir, "cache"))
-    mkpath(state.gh_cli_dir)
-    mkpath(state.build_tools_dir)
     mkpath(state.claude_home_dir)
 
     # Create claude.json file if it doesn't exist
@@ -1237,99 +1322,33 @@ function setup_environment!(state::AppState)
 """)
     end
 
-    # Check if Node.js is installed
-    node_bin = joinpath(state.nodejs_dir, "bin", "node")
-    if !install_jll_tool(state.tools_prefix, "Node.js v22", "NodeJS_22_jll", node_bin, state.nodejs_dir)
-        cprintln(GREEN, " Done!")
-    end
-
-    # Check if gh CLI is installed
-    gh_bin = joinpath(state.gh_cli_dir, "bin", "gh")
-    install_jll_tool(state.tools_prefix, "GitHub CLI", "gh_cli_jll", gh_bin, state.gh_cli_dir)
-
-    # Check if all build tools are installed
-    # Install all build tools together to avoid file conflicts
-    if !are_all_build_tools_installed(state)
-        cprintln(YELLOW, "  Installing build tools...")
-
-        # Remove the entire build tools directory to ensure clean installation
-        if isdir(state.build_tools_dir)
-            rm(state.build_tools_dir; recursive=true, force=true)
-        end
-        mkpath(state.build_tools_dir)
-
-        # Collect build tool artifacts (excluding toolchain components)
-        build_tools_jlls = ["ripgrep_jll", "Python_jll", "less_jll", "procps_jll", "CURL_jll", "jq_jll", "CMake_jll", "rr_jll", "GDB_jll", "LLD_jll"]
-
-        # Collect all build tool artifacts together
-        platform = Base.BinaryPlatforms.HostPlatform()
-        delete!(platform.tags, "julia_version")
-        artifact_paths = collect_artifact_paths(build_tools_jlls; platform, project_dir=tools_project_dir(state.tools_prefix))
-        deploy_artifact_paths(state.build_tools_dir, artifact_paths)
-
-        cprintln(GREEN, "  ✓ Build tools installed")
-    end
-
-    # Set up BinaryBuilder2 toolchain
-    # Compute expected toolchain paths first, then check if all exist
-    target_spec = bb2_target_spec()
-    i686_spec = bb2_i686_target_spec()
-    tc_env = Dict{String,String}()
-    tc_source_trees = Dict{String,Vector{BinaryBuilder2.BinaryBuilderSources.AbstractSource}}()
-    tc_env, tc_source_trees = BinaryBuilder2.apply_toolchains(target_spec, tc_env, tc_source_trees)
-    tc_env, tc_source_trees = BinaryBuilder2.apply_toolchains(i686_spec, tc_env, tc_source_trees)
-
-    sorted_trees = sort(collect(tc_source_trees); by=first)
-    all_deployed = !isempty(sorted_trees) && all(enumerate(sorted_trees)) do (idx, (prefix, _))
-        !startswith(prefix, "/opt/") ||
-            isdir(joinpath(state.toolchain_dir, string(idx, "-", lstrip(prefix, '/'))))
-    end
-
-    if !all_deployed
-        cprintln(YELLOW, "  Setting up BB2 toolchain...")
-
-        # Clear potentially stale toolchain directory
-        rm(state.toolchain_dir; recursive=true, force=true)
-        mkpath(state.toolchain_dir)
-
-        # Deploy toolchain sources
-        for (idx, (prefix, sources)) in enumerate(sorted_trees)
-            if startswith(prefix, "/opt/")
-                deploy_path = joinpath(state.toolchain_dir, string(idx, "-", lstrip(prefix, '/')))
-
-                BinaryBuilder2.BinaryBuilderSources.prepare(sources)
-                BinaryBuilder2.BinaryBuilderSources.deploy(sources, deploy_path)
-            end
-        end
-
-        cprintln(GREEN, "  ✓ BB2 toolchain installed")
-    end
-
-    write_github_auth_helpers!(state)
-
-    # Check if juliaup is installed (separate from build tools)
-    juliaup_bin = joinpath(state.juliaup_dir, "bin", "juliaup")
-    needs_julia_setup = install_jll_tool(state.tools_prefix, "juliaup", "juliaup_jll", juliaup_bin, state.juliaup_dir)
+    deploy_tools!(state)
 
     # Create sandbox config once for all initialization tasks
     config = nothing
-    if needs_julia_setup
+    if !isfile(julia_setup_marker(state))
         config = create_sandbox_config(state)
-        # juliaup was just installed, set up nightly as default and install General registry
+        # Set up nightly as default and install General registry. This may be a depot that
+        # is already in use, if the setup was interrupted or done by an older version.
+        new_depot = !isfile(joinpath(state.julia_dir, "juliaup", "juliaup.json"))
         cprintln(YELLOW, "  Setting up Julia nightly and General registry...")
 
         success = Sandbox.with_executor() do exe
             try
-                # First add nightly channel
+                # First add nightly channel, which does nothing if it is already there
                 run(exe, config, `/opt/juliaup/bin/juliaup add nightly`)
 
-                # Then set it as default
-                run(exe, config, `/opt/juliaup/bin/juliaup default nightly`)
+                # Then set it as default. In an existing depot there already is a default,
+                # since adding the first channel sets it, and the user may have changed it.
+                new_depot && run(exe, config, `/opt/juliaup/bin/juliaup default nightly`)
 
-                # Install the General registry using nightly Julia
-                run(exe, config, `/opt/juliaup/bin/julia +nightly -e "using Pkg; Pkg.Registry.add(\"General\")"`)
+                # Install the General registry using nightly Julia. The BB2 toolchain's
+                # LD_LIBRARY_PATH would make Julia's `zstd` load an incompatible library.
+                run(exe, config, `/usr/bin/env -u LD_LIBRARY_PATH /opt/juliaup/bin/julia +nightly -e "using Pkg; Pkg.Registry.add(\"General\")"`)
 
-                cprintln(GREEN, "  ✓ Julia nightly set as default and General registry installed")
+                touch(julia_setup_marker(state))
+
+                cprintln(GREEN, "  ✓ Julia nightly and General registry installed")
                 return true
             catch e
                 cprintln(YELLOW, "  ⚠ Failed to set up Julia nightly or General registry")
@@ -1516,6 +1535,10 @@ function add_codex_workspace_history_mounts!(mounts::Dict{String, Sandbox.MountI
 end
 
 function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.stdout, stderr=Base.stderr)::Sandbox.SandboxConfig
+    if any(isempty, (state.nodejs_dir, state.gh_cli_dir, state.build_tools_dir, state.toolchain_dir, state.juliaup_dir))
+        error("`deploy_tools!` must be called before `create_sandbox_config`")
+    end
+
     # Get host platform for debian rootfs
     host_platform = Base.BinaryPlatforms.HostPlatform()
 
@@ -1678,27 +1701,10 @@ function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.
         "IS_SANDBOX" => "1"
     )
 
-    # Add toolchain environment variables if toolchain is installed
-    if !isempty(readdir(state.toolchain_dir))
-        # Get toolchain environment from BB2
-        # Create the same target spec to get consistent environment
-        target_spec = bb2_target_spec()
-        i686_spec = bb2_i686_target_spec()
-
-        # Get toolchain environment
-        toolchain_env = Dict{String,String}()
-        source_trees = Dict{String,Vector{BinaryBuilder2.BinaryBuilderSources.AbstractSource}}()
-        env, source_trees = BinaryBuilder2.apply_toolchains(target_spec, env, source_trees)
-        env, source_trees = BinaryBuilder2.apply_toolchains(i686_spec, env, source_trees)
-
-        for (idx, (prefix, srcs)) in enumerate(sort(collect(source_trees); by=first))
-            # Strip leading slashes so that `joinpath()` works as expected,
-            # prefix with `idx` so that we can overlay multiple disparate folders
-            # onto eachother in the sandbox, without clobbering each directory on
-            # the host side.
-            host_path = joinpath(state.toolchain_dir, string(idx, "-", lstrip(prefix, '/')))
-            mounts[prefix] = Sandbox.MountInfo(host_path, Sandbox.MountType.Overlayed)
-        end
+    # Add the environment and mounts of the BB2 toolchain
+    env, source_trees = toolchain_source_trees(env)
+    for (idx, (prefix, _)) in enumerate(source_trees)
+        mounts[prefix] = Sandbox.MountInfo(toolchain_tree_dir(state.toolchain_dir, idx, prefix), Sandbox.MountType.Overlayed)
     end
 
     # https://github.com/JuliaLang/NetworkOptions.jl/issues/41
