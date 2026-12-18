@@ -9,6 +9,7 @@ using Scratch
 using JSON
 using HTTP
 using REPL.Terminals: raw!, TTYTerminal
+using SHA: sha256
 
 include("github_auth.jl")
 using .GitHubAuth
@@ -474,6 +475,10 @@ function print_help()
         procps is available at: /opt/build_tools/bin/ps
         curl is available at: /opt/build_tools/bin/curl
         jq is available at: /opt/build_tools/bin/jq
+        CMake is available at: /opt/build_tools/bin/cmake
+        rr is available at: /opt/build_tools/bin/rr
+        gdb is available at: /opt/build_tools/bin/gdb
+        LLD is available at: /opt/build_tools/tools/ld.lld
         juliaup is available at: /opt/juliaup/bin/juliaup
         BB2 Toolchain (GCC, Binutils, etc.) is available at: /opt/bb-*
         Claude-code is automatically installed on first run
@@ -871,24 +876,59 @@ function load_github_tokens(claude_prefix::String, dangerous_mode::Bool=false)
 end
 
 """
-    install_jll_tool(tool_name::String, jll_name::String, bin_path::String, install_dir::String; post_install=nothing)
+    tools_project_dir(tools_prefix, source=joinpath(dirname(@__DIR__), "tools"))
+
+Return a writable copy of the project in `source`, to resolve the JLLs in. Pkg creates a
+manifest there, and adds a `[sources]` entry to `Project.toml` for JLLs that are also
+standard libraries (LLD_jll). The original must not be modified: it is read-only if Pkg
+installed ClaudeBox, and tracked by git otherwise.
+
+There is a copy for each location and content of the original, so that updating ClaudeBox
+or changing the project resolves the JLLs again.
+"""
+function tools_project_dir(tools_prefix::AbstractString, source::AbstractString=joinpath(dirname(@__DIR__), "tools"))
+    project_file = joinpath(source, "Project.toml")
+    manifest_file = Base.project_file_manifest_path(project_file)
+    files = isnothing(manifest_file) ? [project_file] : [project_file, manifest_file]
+    contents = [basename(file) => read(file, String) for file in files]
+
+    copies = mkpath(joinpath(tools_prefix, "tools_projects"))
+    dir = joinpath(copies, bytes2hex(sha256(repr((source, contents))))[1:16])
+    isdir(dir) && return dir
+
+    # Rename it into place once complete, as another launch may be doing the same
+    staging = mktempdir(copies; prefix=".staging-")
+    for (name, content) in contents
+        write(joinpath(staging, name), content)
+    end
+    try
+        Base.rename(staging, dir)
+    catch e
+        e isa Base.IOError && isdir(dir) || rethrow()
+    end
+    return dir
+end
+
+"""
+    install_jll_tool(tools_prefix::String, tool_name::String, jll_name::String, bin_path::String, install_dir::String; post_install=nothing)
 
 Install a JLL tool if it's not already installed.
 
 # Arguments
+- `tools_prefix`: Directory to keep the copy of the `tools/` project in
 - `tool_name`: Display name of the tool
 - `jll_name`: Name of the JLL package
 - `bin_path`: Full path to the binary to check for existence
 - `install_dir`: Directory to install the tool into
 - `post_install`: Optional function to run after installation
 """
-function install_jll_tool(tool_name::String, jll_name::String, bin_path::String, install_dir::String; post_install=nothing)
+function install_jll_tool(tools_prefix::String, tool_name::String, jll_name::String, bin_path::String, install_dir::String; post_install=nothing)
     platform = Base.BinaryPlatforms.HostPlatform()
     platform["target_libc"] = "glibc"
     platform["target_arch"] = string(Base.BinaryPlatforms.arch(platform))
     delete!(platform.tags, "julia_version")
 
-    artifact_paths = collect_artifact_paths([jll_name]; platform=platform, project_dir=joinpath(dirname(@__DIR__), "tools"))
+    artifact_paths = collect_artifact_paths([jll_name]; platform=platform, project_dir=tools_project_dir(tools_prefix))
     version_marker = joinpath(install_dir, ".artifact_version")
     artifact_fingerprint = join(sort(artifact_paths), "\n")
 
@@ -930,9 +970,15 @@ function are_all_build_tools_installed(state::AppState)
     ps_bin = joinpath(state.build_tools_dir, "bin", "ps")
     curl_bin = joinpath(state.build_tools_dir, "bin", "curl")
     jq_bin = joinpath(state.build_tools_dir, "bin", "jq")
+    cmake_bin = joinpath(state.build_tools_dir, "bin", "cmake")
+    rr_bin = joinpath(state.build_tools_dir, "bin", "rr")
+    gdb_bin = joinpath(state.build_tools_dir, "bin", "gdb")
+    lld_bin = joinpath(state.build_tools_dir, "tools", "ld.lld")
 
     return isfile(rg_bin) && isfile(python_bin) && isfile(less_bin) &&
-           isfile(ps_bin) && isfile(curl_bin) && isfile(jq_bin)
+           isfile(ps_bin) && isfile(curl_bin) && isfile(jq_bin) &&
+           isfile(cmake_bin) && isfile(rr_bin) && isfile(gdb_bin) &&
+           isfile(lld_bin)
 end
 
 function bb2_target_spec()
@@ -1041,13 +1087,13 @@ function setup_environment!(state::AppState)
 
     # Check if Node.js is installed
     node_bin = joinpath(state.nodejs_dir, "bin", "node")
-    if !install_jll_tool("Node.js v22", "NodeJS_22_jll", node_bin, state.nodejs_dir)
+    if !install_jll_tool(state.tools_prefix, "Node.js v22", "NodeJS_22_jll", node_bin, state.nodejs_dir)
         cprintln(GREEN, " Done!")
     end
 
     # Check if gh CLI is installed
     gh_bin = joinpath(state.gh_cli_dir, "bin", "gh")
-    install_jll_tool("GitHub CLI", "gh_cli_jll", gh_bin, state.gh_cli_dir)
+    install_jll_tool(state.tools_prefix, "GitHub CLI", "gh_cli_jll", gh_bin, state.gh_cli_dir)
 
     # Check if all build tools are installed
     # Install all build tools together to avoid file conflicts
@@ -1061,12 +1107,12 @@ function setup_environment!(state::AppState)
         mkpath(state.build_tools_dir)
 
         # Collect build tool artifacts (excluding toolchain components)
-        build_tools_jlls = ["ripgrep_jll", "Python_jll", "less_jll", "procps_jll", "CURL_jll", "jq_jll"]
+        build_tools_jlls = ["ripgrep_jll", "Python_jll", "less_jll", "procps_jll", "CURL_jll", "jq_jll", "CMake_jll", "rr_jll", "GDB_jll", "LLD_jll"]
 
         # Collect all build tool artifacts together
         platform = Base.BinaryPlatforms.HostPlatform()
         delete!(platform.tags, "julia_version")
-        artifact_paths = collect_artifact_paths(build_tools_jlls; platform, project_dir=joinpath(dirname(@__DIR__), "tools"))
+        artifact_paths = collect_artifact_paths(build_tools_jlls; platform, project_dir=tools_project_dir(state.tools_prefix))
         deploy_artifact_paths(state.build_tools_dir, artifact_paths)
 
         cprintln(GREEN, "  ✓ Build tools installed")
@@ -1111,7 +1157,7 @@ function setup_environment!(state::AppState)
 
     # Check if juliaup is installed (separate from build tools)
     juliaup_bin = joinpath(state.juliaup_dir, "bin", "juliaup")
-    needs_julia_setup = install_jll_tool("juliaup", "juliaup_jll", juliaup_bin, state.juliaup_dir)
+    needs_julia_setup = install_jll_tool(state.tools_prefix, "juliaup", "juliaup_jll", juliaup_bin, state.juliaup_dir)
 
     # Create sandbox config once for all initialization tasks
     config = nothing
@@ -1639,7 +1685,9 @@ You are running inside a ClaudeBox sandbox - a secure, isolated environment.
   - Node.js and npm for JavaScript development
   - Git for version control
   - GitHub CLI (gh) for GitHub operations
-  - GNU Make (make) for build automation
+  - GNU Make (make) and CMake 4.x (cmake) for build automation
+  - LLD (ld.lld) for faster linking; use `-fuse-ld=lld`, or `-DLLVM_USE_LINKER=lld` when building LLVM
+  - rr (record/replay) and gdb for debugging
   - ripgrep (rg) for fast text searching
   - Python 3 for Python development
   - Julia (nightly) via juliaup for Julia development

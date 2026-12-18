@@ -230,6 +230,39 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
         end
     end
 
+    @testset "Copy of the tools project" begin
+        mktempdir() do root
+            source = mkpath(joinpath(root, "installed", "tools"))
+            project = joinpath(source, "Project.toml")
+            write(project, "[deps]\n")
+            chmod(project, 0o444)  # like a package installed by Pkg
+            prefix = joinpath(root, "scratch")
+
+            # Pkg can modify the copy, which is kept
+            dir = ClaudeBox.tools_project_dir(prefix, source)
+            @test readdir(dir) == ["Project.toml"]
+            @test read(joinpath(dir, "Project.toml"), String) == "[deps]\n"
+            @test (filemode(joinpath(dir, "Project.toml")) & 0o200) != 0
+            write(joinpath(dir, "Project.toml"), "[sources]\n")
+            write(joinpath(dir, "Manifest.toml"), "resolved")
+            @test ClaudeBox.tools_project_dir(prefix, source) == dir
+            @test read(joinpath(dir, "Manifest.toml"), String) == "resolved"
+            @test read(project, String) == "[deps]\n"
+            @test readdir(source) == ["Project.toml"]
+
+            # There is another copy if the original changes or gets a manifest, or for
+            # another installation
+            manifest = joinpath(source, "Manifest.toml")
+            write(manifest, "manifest")
+            with_manifest = ClaudeBox.tools_project_dir(prefix, source)
+            @test read(joinpath(with_manifest, "Manifest.toml"), String) == "manifest"
+            other = cp(source, joinpath(root, "other"))
+            dirs = [dir, with_manifest, ClaudeBox.tools_project_dir(prefix, other)]
+            @test allunique(dirs)
+            @test sort(readdir(joinpath(prefix, "tools_projects"); join=true)) == sort(dirs)
+        end
+    end
+
     @testset "GitHub Token Refresh" begin
         using JSON
 
@@ -547,6 +580,10 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
         @test isfile(joinpath(state.build_tools_dir, "bin", "ps"))
         @test isfile(joinpath(state.build_tools_dir, "bin", "curl"))
         @test isfile(joinpath(state.build_tools_dir, "bin", "jq"))
+        @test isfile(joinpath(state.build_tools_dir, "bin", "cmake"))
+        @test isfile(joinpath(state.build_tools_dir, "bin", "rr"))
+        @test isfile(joinpath(state.build_tools_dir, "bin", "gdb"))
+        @test isfile(joinpath(state.build_tools_dir, "tools", "ld.lld"))
 
         # Verify other tools
         @test isfile(joinpath(state.nodejs_dir, "bin", "node"))

@@ -1,5 +1,8 @@
 [deps]
+CMake_jll = "3f4e10e2-61f2-5801-8945-23b9d642d0e6"
 CURL_jll = "b21e61f3-bafc-59ac-ab14-4c5c62d6588d"
+GDB_jll = "a8b33d9f-0f8b-5197-9986-f85cbaa50c6c"
+LLD_jll = "d55e3150-da41-5e91-b323-ecfd1eec6109"
 NodeJS_22_jll = "8fca9ca2-e7a1-5ccf-8c05-43be5a78664f"
 Python_jll = "93d3a430-8e7c-50da-8e8d-3dfcfb3baf05"
 gh_cli_jll = "5d31d589-30fb-542f-b82d-10325e863e38"
@@ -8,7 +11,12 @@ juliaup_jll = "038fdbe3-3777-5af9-9568-3738956aeb97"
 less_jll = "80e8a3d7-96cb-5b92-b346-c3bbc7c9cf8e"
 procps_jll = "067cb88e-f685-5f7b-ae80-0aaea8472f72"
 ripgrep_jll = "e10fc14b-37cd-5cbc-b289-ad01b12ebaad"
+rr_jll = "e86bdf43-55f7-5ea2-9fd0-e7daa2c0f2b4"
 
 [compat]
+CMake_jll = "4.5"
 CURL_jll = "8.17"
+GDB_jll = "12.1"
+LLD_jll = "23"
 gh_cli_jll = "2.83"
+rr_jll = "5.10"
