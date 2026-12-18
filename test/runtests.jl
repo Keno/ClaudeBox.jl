@@ -330,6 +330,45 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
         end
     end
 
+    @testset "GitHub repo clone does not record token" begin
+        mktempdir() do dir
+            origin = joinpath(dir, "origin")
+            clone = joinpath(dir, "clone")
+            run(`git init --quiet $origin`)
+            commit(msg) = run(`git -C $origin -c user.name=Test -c user.email=test@example.com commit --quiet --allow-empty -m $msg`)
+            commit("first")
+
+            ClaudeBox.run_github_git(`clone --quiet $origin $clone`, "test-token")
+            config_file = joinpath(clone, ".git", "config")
+            @test !occursin("test-token", read(config_file, String))
+            @test !occursin("credential", read(config_file, String))
+
+            # Updating cleans up clones that did record a token
+            run(`git -C $clone remote set-url origin https://old-token@github.com/test/.claude_sandbox.git`)
+            run(`git -C $clone config credential.helper store`)
+            commit("second")
+            ClaudeBox.update_github_repo(clone, origin, "test-token")
+            @test readchomp(`git -C $clone log -1 --format=%s`) == "second"
+            @test readchomp(`git -C $clone remote get-url origin`) == origin
+            @test !occursin("token", read(config_file, String))
+            @test !occursin("credential", read(config_file, String))
+
+            # The token is supplied to github.com only, and not shown on failure
+            fill(host) = (query = joinpath(dir, "query"); out = joinpath(dir, "out");
+                write(query, "protocol=https\nhost=$host\n\n");
+                open(out, "w") do io
+                    redirect_stdio(stdin=query, stdout=io, stderr=devnull) do
+                        ClaudeBox.run_github_git(`credential fill`, "test-token")
+                    end
+                end;
+                read(out, String))
+            @test occursin("password=test-token", fill("github.com"))
+            err = try fill("example.com") catch e; e end
+            @test err isa ProcessFailedException
+            @test !occursin("test-token", sprint(showerror, err))
+        end
+    end
+
     # Skip tests requiring full environment setup in CI (requires JuliaHub authentication)
     if !IS_CI
     @testset "Git Config in Sandbox" begin

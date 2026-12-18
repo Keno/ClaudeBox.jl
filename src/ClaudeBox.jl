@@ -622,6 +622,32 @@ function reset_julia()
     println()
 end
 
+"""
+    run_github_git(args::Cmd, token::String)
+
+Run `git` on the host, authenticating to github.com with `token`. The token is
+passed through the environment to a one-shot credential helper, so it is never
+written to a git config or credential file, nor visible in the command line. It
+is set with `withenv` rather than `addenv` because a failed `Cmd` prints its own
+environment in the error message.
+"""
+function run_github_git(args::Cmd, token::String)
+    helper = "!f() { test \"\$1\" = get && echo username=x-access-token && echo \"password=\$CLAUDEBOX_GIT_TOKEN\"; }; f"
+    withenv("CLAUDEBOX_GIT_TOKEN" => token, "GIT_TERMINAL_PROMPT" => "0") do
+        # The empty helper discards any helpers configured on the host
+        run(`git -c credential.helper= -c credential.https://github.com.helper=$helper $args`)
+    end
+end
+
+function update_github_repo(repo_dir::String, clone_url::String, token::String)
+    # Clones made by older versions have a token embedded in the origin URL and a
+    # `store` credential helper configured; remove both.
+    run(`git -C $repo_dir remote set-url origin $clone_url`)
+    run(ignorestatus(`git -C $repo_dir config --unset-all credential.helper`))
+    run_github_git(`-C $repo_dir pull --quiet`, token)
+    return nothing
+end
+
 function handle_claude_sandbox_repo!(state::AppState)
     cprintln(BLUE, "Checking for .claude_sandbox repository...")
 
@@ -641,18 +667,9 @@ function handle_claude_sandbox_repo!(state::AppState)
         # Repository exists, update it
         cprintln(YELLOW, "  Updating .claude_sandbox repository...")
         try
-            # Set the token for authentication
-            run(`git -C $sandbox_repo_dir config credential.helper store`)
-
-            # Create credentials file temporarily
-            creds_file = joinpath(state.claude_prefix, "git-credentials")
-            write(creds_file, "https://$(repo_info.username):$(state.github_token)@github.com\n")
-
-            withenv("HOME" => state.claude_prefix) do
-                run(`git -C $sandbox_repo_dir pull --quiet`)
-            end
-
-            rm(creds_file; force=true)
+            # Older versions could leave a copy of the token here
+            rm(joinpath(state.claude_prefix, "git-credentials"); force=true)
+            update_github_repo(sandbox_repo_dir, repo_info.clone_url, state.github_token)
             cprintln(GREEN, "  ✓ Repository updated")
         catch e
             cprintln(YELLOW, "  ⚠ Failed to update repository: $e")
@@ -663,9 +680,7 @@ function handle_claude_sandbox_repo!(state::AppState)
         try
             mkpath(dirname(sandbox_repo_dir))
 
-            # Clone using token authentication
-            clone_url = replace(repo_info.clone_url, "https://github.com/" => "https://$(state.github_token)@github.com/")
-            run(`git clone --quiet $clone_url $sandbox_repo_dir`)
+            run_github_git(`clone --quiet $(repo_info.clone_url) $sandbox_repo_dir`, state.github_token)
 
             cprintln(GREEN, "  ✓ Repository cloned")
         catch e
