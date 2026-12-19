@@ -780,6 +780,16 @@ const IS_CI = haskey(ENV, "JULIA_PKGTEST") || haskey(ENV, "CI")
         @test !haskey(env, "GH_TOKEN")
         @test !any(contains("test-token"), values(env))
 
+        # Inside tmux, TMUX is set, but without naming the host's socket
+        withenv("TMUX" => "/tmp/tmux-1000/default,1,0") do
+            @test ClaudeBox.create_sandbox_config(state).env["TMUX"] == ",0,0"
+        end
+        for outside in (nothing, "")
+            withenv("TMUX" => outside) do
+                @test !haskey(ClaudeBox.create_sandbox_config(state).env, "TMUX")
+            end
+        end
+
         # The mount follows the auth mode, at the same path inside the sandbox
         mktempdir() do dir
             token_mount(state) = get(ClaudeBox.create_sandbox_config(state).mounts, ClaudeBox.SANDBOX_GITHUB_AUTH_DIR, nothing)

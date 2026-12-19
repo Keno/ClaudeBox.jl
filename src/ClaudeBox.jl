@@ -1701,6 +1701,10 @@ function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.
         "IS_SANDBOX" => "1"
     )
 
+    # Tell programs inside that the terminal is tmux. The host's socket isn't
+    # mounted, so leave that field empty: tmux then uses its default server.
+    isempty(get(ENV, "TMUX", "")) || (env["TMUX"] = ",0,0")
+
     # Add the environment and mounts of the BB2 toolchain
     env, source_trees = toolchain_source_trees(env)
     for (idx, (prefix, sources)) in enumerate(source_trees)
