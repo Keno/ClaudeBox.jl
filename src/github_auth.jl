@@ -176,7 +176,8 @@ function refresh_access_token_result(refresh_token::String; dangerous_mode::Bool
             ACCESS_TOKEN_URL,
             ["Accept" => "application/json"],
             "client_id=$(client_id)&refresh_token=$(refresh_token)&grant_type=refresh_token";
-            status_exception=false
+            status_exception=false,
+            readtimeout=30  # the caller holds a lock other sessions wait on
         )
 
         data = try

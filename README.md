@@ -90,6 +90,8 @@ Clear all cached data and reinstall:
 ./bin/claudebox --reset
 ```
 
+This keeps the tool versions that running sandboxes are using.
+
 Reset only the Julia depot (packages and registries):
 ```bash
 ./bin/claudebox --reset-julia
@@ -109,6 +111,14 @@ By default, GitHub authentication uses minimal permissions. For broader access i
 
 ⚠️ **Warning**: This mode grants elevated permissions. Use with caution.
 
+The broader token is only given to sandboxes started with this flag, not to other
+sandboxes running at the same time.
+
+To give the sandbox no GitHub token at all, even if you have authenticated before:
+```bash
+./bin/claudebox --no-github-auth
+```
+
 ### KVM Passthrough
 
 Pass the host's `/dev/kvm` device through to the sandbox to enable hardware
@@ -121,6 +131,28 @@ acceleration, or rr recording inside guests via the virtual PMU):
 This is opt-in and requires the host to have a working `/dev/kvm` (KVM kernel
 module loaded; on cloud VMs, nested virtualization must be enabled). ClaudeBox
 errors out early if `--kvm` is given but the host has no `/dev/kvm`.
+
+### Git Worktrees
+
+If the workspace is a `git worktree`, its `.git` file points at a gitdir (and
+the shared common dir of the main repository) that live outside the workspace.
+ClaudeBox mounts those directories at their original host paths so git works
+inside the sandbox. By default they are mounted read-only, which lets the
+sandbox read branches and objects but prevents it from committing, fetching, or
+otherwise modifying the shared repository. To allow writes (e.g. so the sandbox
+can commit and push from the worktree):
+```bash
+./bin/claudebox --worktree-rw
+```
+
+⚠️ **Warning**: With this flag, the sandbox can change the main repository's git
+hooks and config, which can run commands on the host the next time you use git
+there. The same is true of the `.git` directory of any workspace you mount.
+
+A directory is only mounted if it links back to the workspace, as git sets up. If
+ClaudeBox refuses to mount it after you moved the worktree, run
+`git worktree repair` in the worktree. Workspaces created with
+`--separate-git-dir` have no such link, and are not supported.
 
 ### Help
 
@@ -151,9 +183,11 @@ When you run the app, you'll enter a sandboxed environment where:
 
 If you have a repository named `.claude_sandbox` in your GitHub account, ClaudeBox will automatically:
 
-1. Clone or update the repository on each launch
+1. Clone or update the repository on each launch (from inside the sandbox, so its git hooks and config never run on the host). Sandboxes started with `--dangerous-github-auth` use a separate clone.
 2. Mount it at `/root/.claude_sandbox` in the sandbox
 3. Reference any `CLAUDE_SANDBOX.md` file in the default Claude instructions
+
+With `--no-github-auth`, the copy from the last launch is mounted read-only instead.
 
 This allows you to maintain personal configurations, custom instructions, or project templates that Claude will have access to in every session.
 
@@ -174,6 +208,14 @@ time they run, so token renewal is transparent during long sessions. This is
 wired up automatically whenever GitHub authentication is active; no
 configuration is required. The refresh token never enters the sandbox.
 
+Sandboxes started with the same permissions share one token file, because GitHub
+invalidates the previous access token on every refresh. Whichever session
+refreshes first updates it for all of them.
+
+`GITHUB_TOKEN` and `GH_TOKEN` are not set in the sandbox environment, to avoid
+accidentally leaking the token into logs or session transcripts. If another tool
+needs one, pass it explicitly, e.g. `GITHUB_TOKEN="$(gh auth token)" some-tool`.
+
 ## How It Works
 
 1. Uses Sandbox.jl to create isolated Linux namespace containers
@@ -181,6 +223,17 @@ configuration is required. The refresh token never enters the sandbox.
 3. Stores persistent data in Julia scratch spaces
 4. Mounts your working directory into the sandbox
 5. Runs claude-code or bash in the isolated environment
+
+### Tool Versions
+
+Each version of the tools (Node.js, `gh`, the build tools, the compiler toolchain, ...)
+is deployed into its own directory, which is never modified afterwards. A running
+sandbox keeps the versions it started with, even if you update ClaudeBox and start
+another one. Restart a sandbox to get the new versions.
+
+Old versions are deleted automatically once they have not been used for 14 days, unless
+that would free no space because their files are still shared with installed Julia
+artifacts. Running `Pkg.gc()` removes those artifacts when nothing else uses them.
 
 ## Troubleshooting
 

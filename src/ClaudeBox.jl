@@ -1,17 +1,22 @@
 module ClaudeBox
 
+using Pkg
 using Sandbox
 using JLLPrefixes
+using JLLPrefixes: flatten_artifact_paths
 using BinaryBuilder2
+using BinaryBuilder2: BinaryBuilderSources
 using BinaryBuilderToolchains
 using BinaryBuilderToolchains: HostToolsToolchain
 using Scratch
 using JSON
 using HTTP
+using FileWatching.Pidfile: mkpidlock
 using REPL.Terminals: raw!, TTYTerminal
 
 include("github_auth.jl")
 using .GitHubAuth
+include("tool_versions.jl")
 
 
 # Terminal colors
@@ -25,6 +30,8 @@ const BOLD = "\033[1m"
 
 # Constants
 const TOOLS_SCRATCH_KEY = "claude_code_sandbox_tools"
+# Separate from the above, in which older versions of ClaudeBox delete things
+const TOOL_VERSIONS_SCRATCH_KEY = "claude_code_sandbox_tool_versions"
 const CLAUDE_SCRATCH_KEY = "claude_code_sandbox_settings"
 const JULIA_DEPOT_SCRATCH_KEY = "claude_code_sandbox_julia_depot"
 const VERSION = "1.0.0"
@@ -43,43 +50,74 @@ function lexists(path::AbstractString)
     return ispath(lstat(path))
 end
 
-# When the workspace is a git worktree, its top-level `.git` is a file of the
-# form `gitdir: /path/to/mainrepo/.git/worktrees/<name>` rather than a
-# directory. That gitdir (and the shared "common dir" it links to) live outside
-# the workspace, so git operations fail inside the sandbox unless those paths
-# are made available at their original locations. This returns the host paths
-# that need to be mounted (the common dir and, if separate, the worktree
-# gitdir), or an empty vector if the workspace is not a git worktree.
+"""
+    git_worktree_gitdirs(work_dir)
+
+When the workspace is a git worktree, its top-level `.git` is a file of the form
+`gitdir: /path/to/mainrepo/.git/worktrees/<name>` rather than a directory. Git
+needs that gitdir, and the main repository's `.git` that contains it, at their
+original locations. Return the host paths to mount: the main `.git` for a worktree,
+the gitdir for a submodule, or nothing if the workspace is neither.
+
+The sandbox can write to the workspace, and so can make `.git` name any directory.
+Only accept one that links back to this workspace, as git sets up, since a sandbox
+cannot add that link to a directory it has no access to. With `--worktree-rw` it can
+also write to the main `.git`, so do not trust `commondir` in there either: derive
+the path from where git always puts worktrees.
+"""
 function git_worktree_gitdirs(work_dir::AbstractString)
     dotgit = joinpath(work_dir, ".git")
     isfile(dotgit) || return String[]
-    content = try
-        read(dotgit, String)
-    catch
-        return String[]
+    try
+        m = match(r"^gitdir:\s*(.+?)\s*$"m, read(dotgit, String))
+        m === nothing && return String[]
+        # `abspath` also resolves any `..`; strip the trailing slash that can leave
+        gitdir = String(rstrip(abspath(joinpath(work_dir, m.captures[1])), '/'))
+        isdir(gitdir) || return String[]
+
+        # Compare resolved paths, so that symlinks cannot mislead the checks
+        real_work_dir = realpath(work_dir)
+        real_gitdir = realpath(gitdir)
+        # Already available in the sandbox
+        startswith(real_gitdir * "/", real_work_dir * "/") && return String[]
+
+        is_worktree = git_backlink(joinpath(real_gitdir, "gitdir")) == joinpath(real_work_dir, ".git")
+        if is_worktree && basename(dirname(real_gitdir)) == "worktrees"
+            common = dirname(dirname(gitdir))
+            real_common = dirname(dirname(real_gitdir))
+            if realpath(common) == real_common && isfile(joinpath(real_common, "HEAD")) && isdir(joinpath(real_common, "objects"))
+                return [common]
+            end
+        elseif submodule_worktree(real_gitdir) == real_work_dir
+            return [gitdir]
+        end
+    catch e
+        e isa Union{Base.IOError, SystemError} || rethrow()
     end
-    m = match(r"^gitdir:\s*(.+?)\s*$"m, content)
-    m === nothing && return String[]
-    # Normalize by stripping any trailing slash left by `..` resolution so the
-    # containment check below and the mount paths stay clean.
-    norm(p) = (s = rstrip(String(p), '/'); isempty(s) ? "/" : s)
-    gitdir = String(strip(m.captures[1]))
-    isabspath(gitdir) || (gitdir = abspath(joinpath(work_dir, gitdir)))
-    gitdir = norm(gitdir)
-    isdir(gitdir) || return String[]
-    paths = [gitdir]
-    # The common dir holds the shared object store/refs; for a standard worktree
-    # it is the parent repo's `.git`, an ancestor of gitdir.
-    commondir_file = joinpath(gitdir, "commondir")
-    if isfile(commondir_file)
-        common = String(strip(read(commondir_file, String)))
-        isabspath(common) || (common = abspath(joinpath(gitdir, common)))
-        common = norm(common)
-        isdir(common) && push!(paths, common)
+    cprintln(YELLOW, "⚠ Not mounting the git directory named in $dotgit, as it does not link back to this workspace. If this is a worktree that was moved, run `git worktree repair` in it. Git directories made with `--separate-git-dir` are not supported.")
+    return String[]
+end
+
+# The `.git` file that a worktree's gitdir says it belongs to
+function git_backlink(file::AbstractString)
+    isfile(file) || return nothing
+    path = abspath(joinpath(dirname(file), strip(read(file, String))))
+    isdir(dirname(path)) || return nothing
+    return joinpath(realpath(dirname(path)), basename(path))
+end
+
+# The workspace that a submodule's gitdir says it belongs to
+function submodule_worktree(gitdir::AbstractString)
+    # `git sparse-checkout` moves the setting to `config.worktree`
+    for name in ("config", "config.worktree")
+        config = joinpath(gitdir, name)
+        isfile(config) || continue
+        path = readchomp(ignorestatus(`git config --file $config --no-includes --get core.worktree`))
+        isempty(path) && continue
+        path = abspath(joinpath(gitdir, path))
+        return isdir(path) ? String(rstrip(realpath(path), '/')) : nothing
     end
-    # Drop any path nested inside another candidate (keep the outermost), so we
-    # don't create redundant overlapping mounts.
-    return filter(p -> !any(q -> q != p && startswith(p, rstrip(q, '/') * "/"), paths), paths)
+    return nothing
 end
 
 # Read a single value (e.g. "user.name") from the host's git config, letting git
@@ -96,10 +134,13 @@ end
 
 mutable struct AppState
     tools_prefix::String
+    tool_versions_prefix::String
+    tool_locks::Vector{File}  # Keep the versions in use from being cleaned up
     claude_prefix::String
     julia_depot_prefix::String
-    nodejs_dir::String
     npm_dir::String
+    # These are empty until set by `deploy_tools!`
+    nodejs_dir::String
     gh_cli_dir::String
     build_tools_dir::String
     toolchain_dir::String
@@ -129,6 +170,8 @@ mutable struct AppState
     use_codex::Bool
     preserve_path::Bool
     kvm::Bool
+    worktree_rw::Bool
+    no_github_auth::Bool
 end
 
 """
@@ -192,6 +235,11 @@ function _main(args::Vector{String})::Cint
         return 1
     end
 
+    if options["no_github_auth"] && options["dangerous_github_auth"]
+        cprintln(RED, "Error: --no-github-auth and --dangerous-github-auth cannot be used together")
+        return 1
+    end
+
     # Show banner
     print_banner()
 
@@ -205,21 +253,24 @@ function _main(args::Vector{String})::Cint
     end
 
     # Initialize application state
-    state = initialize_state(options["work_dir"], options["claude_args"], options["bash"], options["dangerous_github_auth"], options["gemini"], options["opencode"], options["codex"], options["preserve"], options["profile"], options["kvm"])
+    state = initialize_state(options["work_dir"], options["claude_args"], options["bash"], options["dangerous_github_auth"], options["gemini"], options["opencode"], options["codex"], options["preserve"], options["profile"], options["kvm"], options["worktree_rw"], options["no_github_auth"])
 
     # Handle GitHub authentication (enabled by default)
     if !options["no_github_auth"]
-        # The refresh token stays on the host. When available, renew the access
-        # token immediately so the sandbox starts with a fresh token and a known
-        # expiry time.
-        if has_github_refresh_token(state)
+        # The refresh token stays on the host. Refreshing invalidates the token
+        # other sessions are using until they reread the shared file, so only do
+        # it when the saved token is expired, about to expire, or rejected.
+        if has_fresh_github_token(state) && GitHubAuth.validate_token(state.github_token; silent=true)
+            cprintln(GREEN, "✓ Using existing valid GitHub token")
+            publish_saved_github_token!(state)
+        elseif has_github_refresh_token(state)
             cprintln(YELLOW, "Refreshing GitHub token...")
             refresh_result = refresh_github_token_result!(state; verbose=true)
             if refresh_result.success
                 cprintln(GREEN, "✓ GitHub token refreshed successfully")
             elseif !isempty(state.github_token) && GitHubAuth.validate_token(state.github_token; silent=true)
                 cprintln(YELLOW, "⚠ Failed to refresh GitHub token ($(refresh_result.reason)); using existing valid token")
-                write_sandbox_github_token(state)
+                publish_saved_github_token!(state)
             else
                 cprintln(YELLOW, "Failed to refresh token ($(refresh_result.reason)), requesting new authentication...")
                 state.github_token = ""
@@ -229,7 +280,7 @@ function _main(args::Vector{String})::Cint
         elseif !isempty(state.github_token)
             if GitHubAuth.validate_token(state.github_token; silent=true)
                 cprintln(GREEN, "✓ Using existing valid GitHub token")
-                write_sandbox_github_token(state)
+                publish_saved_github_token!(state)
             else
                 cprintln(YELLOW, "Existing GitHub token is invalid, requesting new authentication...")
                 state.github_token = ""
@@ -259,7 +310,9 @@ function _main(args::Vector{String})::Cint
             auth_task = @task try
                 token_response = GitHubAuth.authenticate(dangerous_mode=state.dangerous_github_auth)
                 if GitHubAuth.validate_token(token_response.access_token)
-                    store_github_token_response!(state, token_response)
+                    with_github_token_lock(state) do
+                        store_github_token_response!(state, token_response)
+                    end
                     filename = state.dangerous_github_auth ? "github_tokens_dangerous.json" : "github_tokens.json"
                     token_path = joinpath(state.claude_prefix, filename)
                     cprintln(GREEN, "✓ GitHub authenticated and token saved")
@@ -294,13 +347,10 @@ function _main(args::Vector{String})::Cint
     # Setup environment
     setup_environment!(state)
 
-    # Handle .claude_sandbox repository if authenticated
-    if !isempty(state.github_token)
-        handle_claude_sandbox_repo!(state)
-    end
+    handle_claude_sandbox_repo!(state)
 
     # Keep a reference to the host refresh task while run_sandbox blocks.
-    github_refresh_task = options["no_github_auth"] ? nothing : start_github_token_refresh_task!(state)
+    github_refresh_task = start_github_token_refresh_task!(state)
 
     # Create and run sandbox
     run_sandbox(state)
@@ -325,6 +375,7 @@ function parse_args(args::Vector{String})
         "codex" => false,
         "preserve" => false,
         "kvm" => false,
+        "worktree_rw" => false,
         "profile" => nothing,
         "claude_args" => String[]
     )
@@ -358,6 +409,8 @@ function parse_args(args::Vector{String})
             options["preserve"] = true
         elseif arg == "--kvm"
             options["kvm"] = true
+        elseif arg == "--worktree-rw"
+            options["worktree_rw"] = true
         elseif arg == "--profile"
             if i < length(args)
                 i += 1
@@ -425,15 +478,20 @@ function print_help()
         -w, --work-dir DIR  Directory to mount as /workspace (default: current)
         --preserve          Mount directory at same path as parent instead of /workspace
         --profile NAME      Separate Claude Code login/settings under a named profile
-        --reset             Reset tools (Node.js, npm, git, gh) but keep Claude settings
+        --reset             Reset tools (Node.js, npm, git, gh) but keep Claude settings.
+                            Keeps tool versions that running sandboxes are using
         --reset-all         Reset everything including Claude settings
         --reset-julia       Reset Julia depot only (packages and registries)
-        --no-github-auth    Skip GitHub authentication (enabled by default)
+        --no-github-auth    Skip GitHub authentication, and give the sandbox no
+                            GitHub token even if one is saved
         --dangerous-github-auth  Use GitHub auth with broader permissions (repo creation, etc)
         --bash              Keep bash shell open after claude exits
         --kvm               Pass /dev/kvm through to the sandbox (enables
                             hardware virtualization: firecracker, QEMU-KVM,
                             rr inside guests)
+        --worktree-rw       When the workspace is a git worktree, mount its
+                            external gitdir (and the shared common dir)
+                            read-write instead of read-only
         --gemini            Use gemini instead of claude
         --opencode          Use opencode instead of claude
         --codex             Use OpenAI codex instead of claude
@@ -467,27 +525,27 @@ function print_help()
         procps is available at: /opt/build_tools/bin/ps
         curl is available at: /opt/build_tools/bin/curl
         jq is available at: /opt/build_tools/bin/jq
+        CMake is available at: /opt/build_tools/bin/cmake
+        rr is available at: /opt/build_tools/bin/rr
+        gdb is available at: /opt/build_tools/bin/gdb
+        LLD is available at: /opt/build_tools/tools/ld.lld
         juliaup is available at: /opt/juliaup/bin/juliaup
         BB2 Toolchain (GCC, Binutils, etc.) is available at: /opt/bb-*
         Claude-code is automatically installed on first run
     """)
 end
 
-function initialize_state(work_dir::String, claude_args::Vector{String}=String[], keep_bash::Bool=false, dangerous_github_auth::Bool=false, use_gemini::Bool=false, use_opencode::Bool=false, use_codex::Bool=false, preserve_path::Bool=false, claude_profile::Union{String, Nothing}=nothing, kvm::Bool=false)::AppState
+function initialize_state(work_dir::String, claude_args::Vector{String}=String[], keep_bash::Bool=false, dangerous_github_auth::Bool=false, use_gemini::Bool=false, use_opencode::Bool=false, use_codex::Bool=false, preserve_path::Bool=false, claude_profile::Union{String, Nothing}=nothing, kvm::Bool=false, worktree_rw::Bool=false, no_github_auth::Bool=false)::AppState
     if !isnothing(claude_profile)
         claude_profile = validate_profile_name(claude_profile)
     end
 
     tools_prefix = @get_scratch!(TOOLS_SCRATCH_KEY)
+    tool_versions_prefix = @get_scratch!(TOOL_VERSIONS_SCRATCH_KEY)
     claude_prefix = @get_scratch!(CLAUDE_SCRATCH_KEY)
     julia_depot_prefix = @get_scratch!(JULIA_DEPOT_SCRATCH_KEY)
 
-    nodejs_dir = joinpath(tools_prefix, "nodejs")
     npm_dir = joinpath(tools_prefix, "npm")
-    gh_cli_dir = joinpath(tools_prefix, "gh_cli")
-    build_tools_dir = joinpath(tools_prefix, "build_tools")
-    toolchain_dir = joinpath(tools_prefix, "toolchain")
-    juliaup_dir = joinpath(tools_prefix, "juliaup")
     julia_dir = joinpath(julia_depot_prefix, "depot")
     claude_profile_dir = isnothing(claude_profile) ? claude_prefix : joinpath(claude_prefix, "profiles", claude_profile)
     claude_home_dir = joinpath(claude_profile_dir, "claude_home")
@@ -498,7 +556,7 @@ function initialize_state(work_dir::String, claude_args::Vector{String}=String[]
     local_dir = joinpath(claude_prefix, "local")  # For native claude/opencode at ~/.local
 
     # Ensure directories exist, otherwise the mount will fail
-    for dir in (nodejs_dir, npm_dir, gh_cli_dir, build_tools_dir, toolchain_dir, juliaup_dir, julia_dir, claude_home_dir, gemini_home_dir, opencode_home_dir, codex_home_dir, local_dir)
+    for dir in (npm_dir, julia_dir, claude_home_dir, gemini_home_dir, opencode_home_dir, codex_home_dir, local_dir)
         mkpath(dir)
     end
 
@@ -525,10 +583,15 @@ function initialize_state(work_dir::String, claude_args::Vector{String}=String[]
     codex_bin = joinpath(npm_dir, "bin", "codex")
     codex_installed = isfile(codex_bin)
 
-    # Load existing GitHub tokens if available
-    tokens = load_github_tokens(claude_prefix, dangerous_github_auth)
+    # Load existing GitHub tokens if available. With --no-github-auth the saved
+    # token must not be used for anything, so do not load it at all.
+    tokens = if no_github_auth
+        (access_token = "", refresh_token = nothing, expires_at = nothing)
+    else
+        load_github_tokens(claude_prefix, dangerous_github_auth)
+    end
 
-    return AppState(tools_prefix, claude_prefix, julia_depot_prefix, nodejs_dir, npm_dir, gh_cli_dir, build_tools_dir, toolchain_dir, juliaup_dir, julia_dir, claude_profile, claude_home_dir, claude_json_path, gemini_home_dir, opencode_home_dir, codex_home_dir, local_dir, work_dir, claude_installed, gemini_installed, opencode_installed, codex_installed, tokens.access_token, tokens.refresh_token, tokens.expires_at, claude_args, keep_bash, nothing, dangerous_github_auth, use_gemini, use_opencode, use_codex, preserve_path, kvm)
+    return AppState(tools_prefix, tool_versions_prefix, File[], claude_prefix, julia_depot_prefix, npm_dir, "", "", "", "", "", julia_dir, claude_profile, claude_home_dir, claude_json_path, gemini_home_dir, opencode_home_dir, codex_home_dir, local_dir, work_dir, claude_installed, gemini_installed, opencode_installed, codex_installed, tokens.access_token, tokens.refresh_token, tokens.expires_at, claude_args, keep_bash, nothing, dangerous_github_auth, use_gemini, use_opencode, use_codex, preserve_path, kvm, worktree_rw, no_github_auth)
 end
 
 """
@@ -556,9 +619,10 @@ function build_cli_command(state::AppState, extra_args::Vector{String}=String[];
     cli_executable = if use_full_path
         if state.use_gemini || state.use_codex
             "/opt/npm/bin/$cli_name"
+        elseif state.use_opencode
+            "/root/.opencode/bin/$cli_name"
         else
-            # claude and opencode are found via PATH (native installs)
-            cli_name
+            "/root/.local/bin/$cli_name"
         end
     else
         cli_name
@@ -589,12 +653,22 @@ function reset_tools()
     if isdir(scratch_path)
         rm(scratch_path; recursive=true, force=true)
     end
+    tool_versions_path = @get_scratch!(TOOL_VERSIONS_SCRATCH_KEY)
+    remove_unused_tool_versions(Returns(true), tool_versions_path)
+    rm(joinpath(tool_versions_path, "resolved"); recursive=true, force=true)
+    kept = tool_versions(tool_versions_path)
+    if !isempty(kept)
+        cprintln(YELLOW, "  Kept tools that running sandboxes are using: $(join(kept, ", "))")
+    end
     cprintln(GREEN, "✓ Tools reset complete")
     println()
 end
 
 function reset_all()
     cprintln(YELLOW, "Resetting everything (tools and Claude settings)...")
+    if !isempty(tool_versions_in_use(@get_scratch!(TOOL_VERSIONS_SCRATCH_KEY)))
+        cprintln(YELLOW, "⚠ Deleting the tools and settings of sandboxes that are still running. Restart them afterwards.")
+    end
     clear_scratchspaces!(@__MODULE__)
     cprintln(GREEN, "✓ Full reset complete")
     println()
@@ -610,8 +684,48 @@ function reset_julia()
     println()
 end
 
+"""
+    claude_sandbox_sync_cmd(clone_url, dir="/root/.claude_sandbox")
+
+Command that clones `clone_url` into `dir`, or updates it if already cloned. Only
+run this inside the sandbox: `dir` is writable there, and git runs hooks and other
+commands configured in the repository.
+"""
+function claude_sandbox_sync_cmd(clone_url::String, dir::String="/root/.claude_sandbox")
+    script = raw"""
+    export GIT_TERMINAL_PROMPT=0
+    cd "$2" || exit 1
+    if [ -d .git ]; then
+        # Older versions saved a token in the origin URL, and a credential helper
+        git remote set-url origin "$1"
+        git config --unset-all credential.helper
+        exec git pull --quiet
+    else
+        exec git clone --quiet "$1" .
+    fi
+    """
+    return `/bin/sh -c $script sh $clone_url $dir`
+end
+
+# Each auth mode has its own clone: sandboxes can write to it, including its `.git`, and
+# a hook planted there by one with the standard token must not run in one with the
+# dangerous token.
+claude_sandbox_repo_dir(state::AppState) =
+    joinpath(state.claude_prefix, state.dangerous_github_auth ? "claude_sandbox_repo_dangerous" : "claude_sandbox_repo")
+
 function handle_claude_sandbox_repo!(state::AppState)
+    repo_dir = claude_sandbox_repo_dir(state)
+
+    # Syncing needs a token. Without one, use the last synced copy, if any.
+    if isempty(state.github_token)
+        state.claude_sandbox_dir = isdir(joinpath(repo_dir, ".git")) ? repo_dir : nothing
+        return
+    end
+
     cprintln(BLUE, "Checking for .claude_sandbox repository...")
+
+    # Older versions could leave a copy of the token here
+    rm(joinpath(state.claude_prefix, "git-credentials"); force=true)
 
     repo_info = GitHubAuth.check_claude_sandbox_repo(state.github_token)
     if isnothing(repo_info)
@@ -621,53 +735,84 @@ function handle_claude_sandbox_repo!(state::AppState)
 
     cprintln(GREEN, "✓ Found .claude_sandbox repository for $(repo_info.username)")
 
-    # Create directory for the repo
-    sandbox_repo_dir = joinpath(state.claude_prefix, "claude_sandbox_repo")
+    # Set this first, so that the directory is mounted for the sync
+    state.claude_sandbox_dir = mkpath(repo_dir)
 
-    # Clone or update the repository
-    if isdir(joinpath(sandbox_repo_dir, ".git"))
-        # Repository exists, update it
-        cprintln(YELLOW, "  Updating .claude_sandbox repository...")
-        try
-            # Set the token for authentication
-            run(`git -C $sandbox_repo_dir config credential.helper store`)
-
-            # Create credentials file temporarily
-            creds_file = joinpath(state.claude_prefix, "git-credentials")
-            write(creds_file, "https://$(repo_info.username):$(state.github_token)@github.com\n")
-
-            withenv("HOME" => state.claude_prefix) do
-                run(`git -C $sandbox_repo_dir pull --quiet`)
-            end
-
-            rm(creds_file; force=true)
-            cprintln(GREEN, "  ✓ Repository updated")
-        catch e
-            cprintln(YELLOW, "  ⚠ Failed to update repository: $e")
+    cprintln(YELLOW, "  Syncing .claude_sandbox repository...")
+    synced = try
+        config = create_sandbox_config(state)
+        Sandbox.with_executor() do exe
+            success(run(exe, config, ignorestatus(claude_sandbox_sync_cmd(repo_info.clone_url))))
         end
-    else
-        # Clone the repository
-        cprintln(YELLOW, "  Cloning .claude_sandbox repository...")
-        try
-            mkpath(dirname(sandbox_repo_dir))
-
-            # Clone using token authentication
-            clone_url = replace(repo_info.clone_url, "https://github.com/" => "https://$(state.github_token)@github.com/")
-            run(`git clone --quiet $clone_url $sandbox_repo_dir`)
-
-            cprintln(GREEN, "  ✓ Repository cloned")
-        catch e
-            cprintln(RED, "  ✗ Failed to clone repository: $e")
-            state.claude_sandbox_dir = nothing
-            return
-        end
+    catch e
+        e isa InterruptException && rethrow()
+        cprintln(YELLOW, "  ⚠ $(sprint(showerror, e))")
+        false
     end
 
-    state.claude_sandbox_dir = sandbox_repo_dir
+    if synced
+        cprintln(GREEN, "  ✓ Repository synced")
+    elseif isempty(readdir(state.claude_sandbox_dir))
+        cprintln(RED, "  ✗ Failed to clone repository")
+        state.claude_sandbox_dir = nothing
+    else
+        cprintln(YELLOW, "  ⚠ Failed to update repository; using the existing copy")
+    end
+    return
 end
 
-github_auth_dir(state::AppState) = joinpath(state.tools_prefix, "github_auth")
+# Directory holding the access token for the sandboxes to read. All sandboxes with
+# the same auth mode share one, since GitHub invalidates the previous access token
+# on refresh, but a sandbox must never see the other mode's token. Running
+# sandboxes have this directory bind-mounted, so replace the file inside it, never
+# the directory itself. (Older versions used a single `github_auth` directory under
+# `tools_prefix` and may still mount all of it, so do not put anything there.)
+github_auth_dir(state::AppState) =
+    joinpath(state.claude_prefix, "github_auth", state.dangerous_github_auth ? "dangerous" : "standard")
 github_token_file(state::AppState) = joinpath(github_auth_dir(state), "token")
+
+# Whether this sandbox should be given the token file
+has_sandbox_github_token(state::AppState) =
+    !state.no_github_auth && !isempty(state.github_token) && isfile(github_token_file(state))
+
+has_fresh_github_token(state::AppState) =
+    !isempty(state.github_token) && !isnothing(state.github_token_expires_at) &&
+    state.github_token_expires_at > time() + GITHUB_TOKEN_REFRESH_SKEW_SECONDS
+
+"""
+    with_github_token_lock(f, state::AppState)
+
+Run `f` while holding the lock on the saved tokens for this auth mode. Refresh
+tokens are single-use, so concurrent sessions must not refresh at the same time.
+Not reentrant.
+"""
+function with_github_token_lock(f, state::AppState)
+    mkpath(state.claude_prefix)
+    lock_file = joinpath(state.claude_prefix, state.dangerous_github_auth ? "github_tokens_dangerous.lock" : "github_tokens.lock")
+    # `stale_age` recovers the lock if its holder was killed
+    return mkpidlock(f, lock_file; stale_age=15, poll_interval=1)
+end
+
+# Replace the in-memory tokens with the saved ones, which another session may have
+# refreshed. Must be called with the token lock held.
+function reload_github_tokens!(state::AppState)
+    tokens = load_github_tokens(state.claude_prefix, state.dangerous_github_auth)
+    if !isempty(tokens.access_token)
+        state.github_token = tokens.access_token
+        state.github_refresh_token = tokens.refresh_token
+        state.github_token_expires_at = tokens.expires_at
+    end
+    return nothing
+end
+
+# Make the saved access token available to the sandboxes
+function publish_saved_github_token!(state::AppState)
+    with_github_token_lock(state) do
+        reload_github_tokens!(state)
+        write_sandbox_github_token(state)
+    end
+    return nothing
+end
 
 has_github_refresh_token(state::AppState) =
     !isnothing(state.github_refresh_token) && !isempty(something(state.github_refresh_token, ""))
@@ -690,36 +835,64 @@ function store_github_token_response!(state::AppState, response::GitHubAuth.Acce
     return nothing
 end
 
-function write_sandbox_github_token(state::AppState)
-    token_file = github_token_file(state)
-    mkpath(dirname(token_file))
-    if isempty(state.github_token)
-        rm(token_file; force=true)
-    else
-        tmp = tempname(dirname(token_file))
-        write(tmp, state.github_token)
-        chmod(tmp, 0o600)
-        mv(tmp, token_file; force=true)
+"""
+    write_private_file(path::String, content::String)
+
+Atomically replace `path` with `content`, readable only by the current user.
+`mktemp` creates the file with mode 0600, so unlike a `write` followed by a
+`chmod`, the content is never exposed to other users.
+"""
+function write_private_file(path::String, content::String)
+    tmp, io = mktemp(dirname(path))
+    try
+        write(io, content)
+    finally
+        close(io)
     end
+    mv(tmp, path; force=true)
     return nothing
 end
 
-function refresh_github_token_result!(state::AppState; verbose::Bool=false)
-    has_github_refresh_token(state) || return (success = false, reason = "no GitHub refresh token is available", retryable = false)
+function write_sandbox_github_token(state::AppState)
+    # Other sessions may be using the file, so never remove it
+    isempty(state.github_token) && return nothing
+    token_file = github_token_file(state)
+    mkpath(dirname(token_file))
+    write_private_file(token_file, state.github_token)
+    return nothing
+end
 
-    refresh_result = GitHubAuth.refresh_access_token_result(
-        state.github_refresh_token;
-        dangerous_mode=state.dangerous_github_auth)
-    if isnothing(refresh_result.response)
-        return (success = false, reason = refresh_result.reason, retryable = refresh_result.retryable)
-    end
+"""
+    refresh_github_token_result!(state::AppState; verbose=false, refresh=GitHubAuth.refresh_access_token_result)
 
-    store_github_token_response!(state, refresh_result.response)
-    if verbose
-        filename = state.dangerous_github_auth ? "github_tokens_dangerous.json" : "github_tokens.json"
-        cprintln(CYAN, "   Token location: $(joinpath(state.claude_prefix, filename))")
+Renew the access token. If another session has already done so, use its token:
+refreshing again would invalidate it, and our own refresh token no longer works.
+"""
+function refresh_github_token_result!(state::AppState; verbose::Bool=false, refresh=GitHubAuth.refresh_access_token_result)
+    no_refresh_token = (success = false, reason = "no GitHub refresh token is available", retryable = false)
+    has_github_refresh_token(state) || return no_refresh_token
+
+    return with_github_token_lock(state) do
+        previous_token = state.github_token
+        reload_github_tokens!(state)
+        if state.github_token != previous_token && has_fresh_github_token(state)
+            write_sandbox_github_token(state)
+            return (success = true, reason = "", retryable = true)
+        end
+        has_github_refresh_token(state) || return no_refresh_token
+
+        refresh_result = refresh(state.github_refresh_token; dangerous_mode=state.dangerous_github_auth)
+        if isnothing(refresh_result.response)
+            return (success = false, reason = refresh_result.reason, retryable = refresh_result.retryable)
+        end
+
+        store_github_token_response!(state, refresh_result.response)
+        if verbose
+            filename = state.dangerous_github_auth ? "github_tokens_dangerous.json" : "github_tokens.json"
+            cprintln(CYAN, "   Token location: $(joinpath(state.claude_prefix, filename))")
+        end
+        return (success = true, reason = "", retryable = true)
     end
-    return (success = true, reason = "", retryable = true)
 end
 
 function refresh_github_token!(state::AppState; verbose::Bool=false)
@@ -738,7 +911,6 @@ next_github_token_refresh_retry_delay(delay::Real) =
 
 function start_github_token_refresh_task!(state::AppState)
     has_github_refresh_token(state) || return nothing
-    write_sandbox_github_token(state)
 
     return @async begin
         retry_delay = GITHUB_TOKEN_REFRESH_INITIAL_RETRY_SECONDS
@@ -759,11 +931,15 @@ function start_github_token_refresh_task!(state::AppState)
     end
 end
 
-function write_github_auth_helpers!(state::AppState)
-    # Create a credential helper script in build_tools (after build tools are installed)
-    credential_helper_path = joinpath(state.build_tools_dir, "bin", "git-credential-gh")
-    mkpath(dirname(credential_helper_path))
-    write(credential_helper_path, """
+"""
+    github_auth_helpers()
+
+Scripts, by path in the build tools directory, that let `git` and `gh` authenticate. That
+directory is shared by sandboxes of every auth mode, so they must not depend on the mode
+and must work without a token.
+"""
+function github_auth_helpers()
+    credential_helper = """
 #!/bin/sh
 # Git credential helper. Prefers the ClaudeBox-managed token refreshed by the
 # host, falling back to the current environment and then the GitHub CLI.
@@ -788,11 +964,9 @@ case "\$1" in
         exit 0
         ;;
 esac
-""")
-    chmod(credential_helper_path, 0o755)
+"""
 
-    gh_wrapper_path = joinpath(state.build_tools_dir, "bin", "gh")
-    write(gh_wrapper_path, """
+    gh_wrapper = """
 #!/bin/sh
 # Keep gh using the latest host-refreshed token.
 if [ -s $SANDBOX_GITHUB_TOKEN_FILE ]; then
@@ -803,9 +977,9 @@ if [ -s $SANDBOX_GITHUB_TOKEN_FILE ]; then
     fi
 fi
 exec /opt/gh_cli/bin/gh "\$@"
-""")
-    chmod(gh_wrapper_path, 0o755)
-    return nothing
+"""
+
+    return ["bin/git-credential-gh" => credential_helper, "bin/gh" => gh_wrapper]
 end
 
 function save_github_tokens(claude_prefix::String, access_token::String, refresh_token::Union{String, Nothing}=nothing, dangerous_mode::Bool=false; expires_at::Union{Real, Nothing}=nothing)
@@ -837,10 +1011,18 @@ function save_github_tokens(claude_prefix::String, access_token::String, refresh
     )
 
     # Save to the appropriate file
-    write(token_file, JSON.json(all_tokens[key]))
+    write_private_file(token_file, JSON.json(all_tokens[key]))
 end
 
 function load_github_tokens(claude_prefix::String, dangerous_mode::Bool=false)
+    # Older versions saved these with umask-dependent permissions
+    for fname in ("github_tokens.json", "github_tokens_dangerous.json")
+        fpath = joinpath(claude_prefix, fname)
+        if isfile(fpath) && (filemode(fpath) & 0o077) != 0
+            chmod(fpath, 0o600)
+        end
+    end
+
     # Use different files for normal vs dangerous mode
     filename = dangerous_mode ? "github_tokens_dangerous.json" : "github_tokens.json"
     token_file = joinpath(claude_prefix, filename)
@@ -864,68 +1046,176 @@ function load_github_tokens(claude_prefix::String, dangerous_mode::Bool=false)
 end
 
 """
-    install_jll_tool(tool_name::String, jll_name::String, bin_path::String, install_dir::String; post_install=nothing)
+    tools_project_dir(tools_prefix, source=joinpath(dirname(@__DIR__), "tools"))
 
-Install a JLL tool if it's not already installed.
+Return a writable copy of the project in `source`, to resolve the JLLs in. Pkg creates a
+manifest there, and adds a `[sources]` entry to `Project.toml` for JLLs that are also
+standard libraries (LLD_jll). The original must not be modified: it is read-only if Pkg
+installed ClaudeBox, and tracked by git otherwise.
 
-# Arguments
-- `tool_name`: Display name of the tool
-- `jll_name`: Name of the JLL package
-- `bin_path`: Full path to the binary to check for existence
-- `install_dir`: Directory to install the tool into
-- `post_install`: Optional function to run after installation
+There is a copy for each location and content of the original, so that updating ClaudeBox
+or changing the project resolves the JLLs again.
 """
-function install_jll_tool(tool_name::String, jll_name::String, bin_path::String, install_dir::String; post_install=nothing)
-    platform = Base.BinaryPlatforms.HostPlatform()
-    platform["target_libc"] = "glibc"
-    platform["target_arch"] = string(Base.BinaryPlatforms.arch(platform))
-    delete!(platform.tags, "julia_version")
+function tools_project_dir(tools_prefix::AbstractString, source::AbstractString=joinpath(dirname(@__DIR__), "tools"))
+    project_file = joinpath(source, "Project.toml")
+    manifest_file = Base.project_file_manifest_path(project_file)
+    files = isnothing(manifest_file) ? [project_file] : [project_file, manifest_file]
+    contents = [x for file in files for x in (basename(file), read(file, String))]
 
-    artifact_paths = collect_artifact_paths([jll_name]; platform=platform, project_dir=joinpath(dirname(@__DIR__), "tools"))
-    version_marker = joinpath(install_dir, ".artifact_version")
-    artifact_fingerprint = join(sort(artifact_paths), "\n")
+    copies = mkpath(joinpath(tools_prefix, "tools_projects"))
+    dir = joinpath(copies, tool_version_key([source; contents]))
+    isdir(dir) && return dir
 
-    needs_install = !isfile(bin_path) || !isfile(version_marker)
-    if !needs_install
-        needs_install = read(version_marker, String) != artifact_fingerprint
+    # Rename it into place once complete, as another launch may be doing the same
+    staging = mktempdir(copies; prefix=".staging-")
+    for (name, content) in Iterators.partition(contents, 2)
+        write(joinpath(staging, name), content)
     end
-
-    if needs_install
-        cprintln(YELLOW, "  Installing $tool_name...")
-        if isdir(install_dir)
-            rm(install_dir; recursive=true, force=true)
-        end
-        mkpath(install_dir)
-        deploy_artifact_paths(install_dir, artifact_paths)
-        write(version_marker, artifact_fingerprint)
-
-        if !isnothing(post_install)
-            post_install()
-        end
-
-        cprintln(GREEN, "  ✓ $tool_name installed")
-        return true
+    try
+        Base.rename(staging, dir)
+    catch e
+        e isa Base.IOError && isdir(dir) || rethrow()
     end
-    return false
+    return dir
+end
+
+jll_tools_key(artifact_paths, scripts) =
+    tool_version_key(["artifacts"; sort(artifact_paths); "scripts"; [x for script in scripts for x in script]])
+
+function deploy_jll_tools(dir::AbstractString, artifact_paths::Vector{String}, scripts)
+    # If artifacts contain the same file, the first one wins, so use a fixed order
+    artifact_paths = sort(artifact_paths)
+    deploy_artifact_paths(dir, artifact_paths)
+    for (name, content) in scripts
+        path = joinpath(dir, name)
+        mkpath(dirname(path))
+        # An existing file may be a hardlink, so writing to it would modify the artifact
+        rm(path; force=true)
+        write(path, content)
+        chmod(path, 0o755)
+    end
+    return artifact_paths
 end
 
 """
-    are_all_build_tools_installed(state::AppState) -> Bool
+    acquire_jll_tools!(state, group, description, jlls, platform; scripts=[])
 
-Check if all required build tools are installed in the expected locations.
+Return a directory with the contents of the given JLLs, and of `scripts`, which are pairs
+of a relative path and the content. Deploy it first if there is none for the versions in
+`tools/Project.toml`.
 """
-function are_all_build_tools_installed(state::AppState)
-    # With BB2, we only install these tools in build_tools_dir
-    # Git, Make, GCC, Binutils, Clang, LLD are provided by the BB2 toolchain
-    rg_bin = joinpath(state.build_tools_dir, "bin", "rg")
-    python_bin = joinpath(state.build_tools_dir, "bin", "python3")
-    less_bin = joinpath(state.build_tools_dir, "bin", "less")
-    ps_bin = joinpath(state.build_tools_dir, "bin", "ps")
-    curl_bin = joinpath(state.build_tools_dir, "bin", "curl")
-    jq_bin = joinpath(state.build_tools_dir, "bin", "jq")
+function acquire_jll_tools!(state::AppState, group::String, description::String, jlls::Vector{String}, platform; scripts=Pair{String,String}[])
+    project_dir = tools_project_dir(state.tools_prefix)
+    resolve() = flatten_artifact_paths(collect_artifact_paths(jlls; platform, project_dir))
+    function resolve_inputs()
+        project_file = joinpath(project_dir, "Project.toml")
+        manifest_file = Base.project_file_manifest_path(project_file)
+        manifest = isnothing(manifest_file) ? "" : read(manifest_file, String)
+        # Standard libraries are resolved to the version for this version of Julia
+        return [string(Base.VERSION), triplet(platform), join(jlls, ","), read(project_file, String), manifest]
+    end
+    # Resolving uses the network, even if everything is in the manifest, so avoid doing it
+    # at every launch
+    artifact_paths = cached_resolution(resolve, resolve_inputs, state.tool_versions_prefix)
+    return acquire_tools!(state, group, description, jll_tools_key(artifact_paths, scripts)) do dir
+        # Reinstall any that were garbage collected since
+        all(isdir, artifact_paths) || resolve()
+        deploy_jll_tools(dir, artifact_paths, scripts)
+    end
+end
 
-    return isfile(rg_bin) && isfile(python_bin) && isfile(less_bin) &&
-           isfile(ps_bin) && isfile(curl_bin) && isfile(jq_bin)
+function acquire_tools!(deploy, state::AppState, group::String, description::String, key::String)
+    dir, lock = acquire_tool_version(state.tool_versions_prefix, group, key) do staging
+        cprintln(YELLOW, "  Installing $description...")
+        artifact_paths = deploy(staging)
+        cprintln(GREEN, "  ✓ $description installed")
+        return artifact_paths
+    end
+    push!(state.tool_locks, lock)
+    return dir
+end
+
+# The sources that make up the BB2 toolchain, by the path to mount them at. Sorted, since
+# the position of each is part of the name of its directory.
+function toolchain_source_trees(env::Dict{String,String}=Dict{String,String}())
+    source_trees = Dict{String,Vector{BinaryBuilderSources.AbstractSource}}()
+    for spec in (bb2_target_spec(), bb2_i686_target_spec())
+        env, source_trees = BinaryBuilder2.apply_toolchains(spec, env, source_trees)
+    end
+    return env, sort!(collect(source_trees); by=first)
+end
+
+# Strip leading slashes so that `joinpath()` works as expected, prefix with `idx` so that
+# we can overlay multiple disparate folders onto eachother in the sandbox, without
+# clobbering each directory on the host side.
+toolchain_tree_dir(toolchain_dir, idx, prefix) = joinpath(toolchain_dir, string(idx, "-", lstrip(prefix, '/')))
+
+# `BinaryBuilderSources.target` does not support a `GeneratedSource`
+source_target(source::BinaryBuilderSources.AbstractSource) = BinaryBuilderSources.target(source)
+source_target(source::BinaryBuilderSources.GeneratedSource) = source.ds.target
+
+# This uses `spec_hash`, which covers the versions BB2 selected and the code generating its
+# wrappers. `content_hash` would require calling `prepare` at every launch, which needs the
+# network and can take a minute once BB2's copy of the registry is over an hour old.
+# Leave out the state of that registry, since `prepare` updates it. New commits on a branch
+# that BB2 takes a JLL from are not noticed until something else changes the key.
+function toolchain_key(source_trees)
+    registries = Pkg.Registry.RegistryInstance[]
+    inputs = String[]
+    for (idx, (prefix, sources)) in enumerate(source_trees)
+        push!(inputs, string(idx), prefix, string(length(sources)))
+        for source in sources
+            push!(inputs, source_target(source), bytes2hex(BinaryBuilderSources.spec_hash(source; registries)))
+        end
+    end
+    return tool_version_key(inputs)
+end
+
+function deploy_toolchain(dir::AbstractString, source_trees)
+    artifact_paths = String[]
+    for (idx, (prefix, sources)) in enumerate(source_trees)
+        BinaryBuilderSources.prepare(sources)
+        BinaryBuilderSources.deploy(sources, toolchain_tree_dir(dir, idx, prefix))
+        for source in sources
+            source isa BinaryBuilderSources.JLLSource && append!(artifact_paths, source.artifact_paths)
+        end
+    end
+    return sort!(unique!(artifact_paths))
+end
+
+"""
+    deploy_tools!(state::AppState)
+
+Set the tool directories in `state` to ones containing the current versions, deploying
+those that don't exist yet, and keep them in use until claudebox exits.
+"""
+function deploy_tools!(state::AppState)
+    platform = Base.BinaryPlatforms.HostPlatform()
+    delete!(platform.tags, "julia_version")
+    target_platform = deepcopy(platform)
+    target_platform["target_libc"] = "glibc"
+    target_platform["target_arch"] = string(Base.BinaryPlatforms.arch(platform))
+
+    state.nodejs_dir = acquire_jll_tools!(state, "nodejs", "Node.js v22", ["NodeJS_22_jll"], target_platform)
+    state.gh_cli_dir = acquire_jll_tools!(state, "gh_cli", "GitHub CLI", ["gh_cli_jll"], target_platform)
+    state.juliaup_dir = acquire_jll_tools!(state, "juliaup", "juliaup", ["juliaup_jll"], target_platform)
+
+    # Git, Make, GCC and Binutils are provided by the BB2 toolchain
+    build_tools_jlls = ["ripgrep_jll", "Python_jll", "less_jll", "procps_jll", "CURL_jll", "jq_jll", "CMake_jll", "rr_jll", "GDB_jll", "LLD_jll"]
+    state.build_tools_dir = acquire_jll_tools!(state, "build_tools", "build tools", build_tools_jlls, platform; scripts=github_auth_helpers())
+
+    _, source_trees = toolchain_source_trees()
+    state.toolchain_dir = acquire_tools!(state, "toolchain", "BB2 toolchain", toolchain_key(source_trees)) do dir
+        deploy_toolchain(dir, source_trees)
+    end
+
+    try
+        collect_old_tool_versions(state.tool_versions_prefix)
+    catch e
+        e isa Union{Base.IOError, SystemError} || rethrow()
+        cprintln(YELLOW, "  ⚠ Failed to clean up old tool versions: $(sprint(showerror, e))")
+    end
+    return nothing
 end
 
 function bb2_target_spec()
@@ -959,16 +1249,17 @@ function bb2_i686_target_spec()
     )
 end
 
+# Exists once the setup of the Julia depot has finished. It is next to the depot, so that
+# `--reset-julia` deletes both.
+julia_setup_marker(state::AppState) = joinpath(state.julia_depot_prefix, "setup_complete")
+
 function setup_environment!(state::AppState)
     cprintln(BLUE, "Setting up environment...")
 
     # Create directories
-    mkpath(state.nodejs_dir)
     mkpath(joinpath(state.npm_dir, "bin"))
     mkpath(joinpath(state.npm_dir, "lib"))
     mkpath(joinpath(state.npm_dir, "cache"))
-    mkpath(state.gh_cli_dir)
-    mkpath(state.build_tools_dir)
     mkpath(state.claude_home_dir)
 
     # Create claude.json file if it doesn't exist
@@ -1032,99 +1323,32 @@ function setup_environment!(state::AppState)
 """)
     end
 
-    # Check if Node.js is installed
-    node_bin = joinpath(state.nodejs_dir, "bin", "node")
-    if !install_jll_tool("Node.js v22", "NodeJS_22_jll", node_bin, state.nodejs_dir)
-        cprintln(GREEN, " Done!")
-    end
-
-    # Check if gh CLI is installed
-    gh_bin = joinpath(state.gh_cli_dir, "bin", "gh")
-    install_jll_tool("GitHub CLI", "gh_cli_jll", gh_bin, state.gh_cli_dir)
-
-    # Check if all build tools are installed
-    # Install all build tools together to avoid file conflicts
-    if !are_all_build_tools_installed(state)
-        cprintln(YELLOW, "  Installing build tools...")
-
-        # Remove the entire build tools directory to ensure clean installation
-        if isdir(state.build_tools_dir)
-            rm(state.build_tools_dir; recursive=true, force=true)
-        end
-        mkpath(state.build_tools_dir)
-
-        # Collect build tool artifacts (excluding toolchain components)
-        build_tools_jlls = ["ripgrep_jll", "Python_jll", "less_jll", "procps_jll", "CURL_jll", "jq_jll"]
-
-        # Collect all build tool artifacts together
-        platform = Base.BinaryPlatforms.HostPlatform()
-        delete!(platform.tags, "julia_version")
-        artifact_paths = collect_artifact_paths(build_tools_jlls; platform, project_dir=joinpath(dirname(@__DIR__), "tools"))
-        deploy_artifact_paths(state.build_tools_dir, artifact_paths)
-
-        cprintln(GREEN, "  ✓ Build tools installed")
-    end
-
-    # Set up BinaryBuilder2 toolchain
-    # Compute expected toolchain paths first, then check if all exist
-    target_spec = bb2_target_spec()
-    i686_spec = bb2_i686_target_spec()
-    tc_env = Dict{String,String}()
-    tc_source_trees = Dict{String,Vector{BinaryBuilder2.BinaryBuilderSources.AbstractSource}}()
-    tc_env, tc_source_trees = BinaryBuilder2.apply_toolchains(target_spec, tc_env, tc_source_trees)
-    tc_env, tc_source_trees = BinaryBuilder2.apply_toolchains(i686_spec, tc_env, tc_source_trees)
-
-    sorted_trees = sort(collect(tc_source_trees); by=first)
-    all_deployed = !isempty(sorted_trees) && all(enumerate(sorted_trees)) do (idx, (prefix, _))
-        !startswith(prefix, "/opt/") ||
-            isdir(joinpath(state.toolchain_dir, string(idx, "-", lstrip(prefix, '/'))))
-    end
-
-    if !all_deployed
-        cprintln(YELLOW, "  Setting up BB2 toolchain...")
-
-        # Clear potentially stale toolchain directory
-        rm(state.toolchain_dir; recursive=true, force=true)
-        mkpath(state.toolchain_dir)
-
-        # Deploy toolchain sources
-        for (idx, (prefix, sources)) in enumerate(sorted_trees)
-            if startswith(prefix, "/opt/")
-                deploy_path = joinpath(state.toolchain_dir, string(idx, "-", lstrip(prefix, '/')))
-
-                BinaryBuilder2.BinaryBuilderSources.prepare(sources)
-                BinaryBuilder2.BinaryBuilderSources.deploy(sources, deploy_path)
-            end
-        end
-
-        cprintln(GREEN, "  ✓ BB2 toolchain installed")
-    end
-
-    write_github_auth_helpers!(state)
-
-    # Check if juliaup is installed (separate from build tools)
-    juliaup_bin = joinpath(state.juliaup_dir, "bin", "juliaup")
-    needs_julia_setup = install_jll_tool("juliaup", "juliaup_jll", juliaup_bin, state.juliaup_dir)
+    deploy_tools!(state)
 
     # Create sandbox config once for all initialization tasks
     config = nothing
-    if needs_julia_setup
+    if !isfile(julia_setup_marker(state))
         config = create_sandbox_config(state)
-        # juliaup was just installed, set up nightly as default and install General registry
+        # Set up nightly as default and install General registry. This may be a depot that
+        # is already in use, if the setup was interrupted or done by an older version.
+        new_depot = !isfile(joinpath(state.julia_dir, "juliaup", "juliaup.json"))
         cprintln(YELLOW, "  Setting up Julia nightly and General registry...")
 
         success = Sandbox.with_executor() do exe
             try
-                # First add nightly channel
+                # First add nightly channel, which does nothing if it is already there
                 run(exe, config, `/opt/juliaup/bin/juliaup add nightly`)
 
-                # Then set it as default
-                run(exe, config, `/opt/juliaup/bin/juliaup default nightly`)
+                # Then set it as default. In an existing depot there already is a default,
+                # since adding the first channel sets it, and the user may have changed it.
+                new_depot && run(exe, config, `/opt/juliaup/bin/juliaup default nightly`)
 
                 # Install the General registry using nightly Julia
                 run(exe, config, `/opt/juliaup/bin/julia +nightly -e "using Pkg; Pkg.Registry.add(\"General\")"`)
 
-                cprintln(GREEN, "  ✓ Julia nightly set as default and General registry installed")
+                touch(julia_setup_marker(state))
+
+                cprintln(GREEN, "  ✓ Julia nightly and General registry installed")
                 return true
             catch e
                 cprintln(YELLOW, "  ⚠ Failed to set up Julia nightly or General registry")
@@ -1311,6 +1535,10 @@ function add_codex_workspace_history_mounts!(mounts::Dict{String, Sandbox.MountI
 end
 
 function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.stdout, stderr=Base.stderr)::Sandbox.SandboxConfig
+    if any(isempty, (state.nodejs_dir, state.gh_cli_dir, state.build_tools_dir, state.toolchain_dir, state.juliaup_dir))
+        error("`deploy_tools!` must be called before `create_sandbox_config`")
+    end
+
     # Get host platform for debian rootfs
     host_platform = Base.BinaryPlatforms.HostPlatform()
 
@@ -1347,28 +1575,36 @@ function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.
     end
 
     # If the workspace is a git worktree, its `.git` file points at a gitdir (and
-    # shared common dir) that live outside the workspace. Mount them read-only at
-    # their original host paths so git resolves the worktree inside the sandbox.
+    # shared common dir) that live outside the workspace. Mount them at their
+    # original host paths so git resolves the worktree inside the sandbox. They
+    # are read-only by default (so the sandbox can read refs/objects but cannot
+    # commit, fetch, or otherwise modify the shared repository); --worktree-rw
+    # mounts them read-write instead.
+    worktree_mount_type = state.worktree_rw ? Sandbox.MountType.ReadWrite : Sandbox.MountType.ReadOnly
+    worktree_mount_desc = state.worktree_rw ? "read-write" : "read-only"
     for gitpath in git_worktree_gitdirs(state.work_dir)
         # Skip anything already covered by an existing (non-root) mount. The
         # root mount "/" is excluded: every mount is nested under it, so it would
         # spuriously "cover" every absolute path.
         covered = any(p -> p != "/" && (gitpath == p || startswith(gitpath, rstrip(p, '/') * "/")), keys(mounts))
         if !covered
-            mounts[gitpath] = Sandbox.MountInfo(gitpath, Sandbox.MountType.ReadOnly)
-            cprintln(CYAN, "📁 Mounting git worktree directory (read-only): $gitpath")
+            mounts[gitpath] = Sandbox.MountInfo(gitpath, worktree_mount_type)
+            cprintln(CYAN, "📁 Mounting git worktree directory ($worktree_mount_desc): $gitpath")
         end
     end
 
     # Add claude_sandbox repository if available
     if !isnothing(state.claude_sandbox_dir) && isdir(state.claude_sandbox_dir)
-        mounts["/root/.claude_sandbox"] = Sandbox.MountInfo(state.claude_sandbox_dir, Sandbox.MountType.ReadWrite)
+        # Read-only without a token: otherwise the sandbox could plant a git hook
+        # that a later one, which does have a token, would run when syncing.
+        mount_type = isempty(state.github_token) ? Sandbox.MountType.ReadOnly : Sandbox.MountType.ReadWrite
+        mounts["/root/.claude_sandbox"] = Sandbox.MountInfo(state.claude_sandbox_dir, mount_type)
     end
 
     # Bind-mount the host-refreshed GitHub token file into the sandbox. The
     # sandbox can read the current access token, but the refresh token remains
     # only in the host-side ClaudeBox settings.
-    if isfile(github_token_file(state))
+    if has_sandbox_github_token(state)
         mounts[SANDBOX_GITHUB_AUTH_DIR] = Sandbox.MountInfo(github_auth_dir(state), Sandbox.MountType.ReadOnly)
     end
 
@@ -1450,7 +1686,9 @@ function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.
         "GEMINI_API_KEY" => get(ENV, "GEMINI_API_KEY", ""),
         "OPENAI_API_KEY" => get(ENV, "OPENAI_API_KEY", ""),
         "GROQ_API_KEY" => get(ENV, "GROQ_API_KEY", ""),
-        "GITHUB_TOKEN" => state.github_token,
+        # GITHUB_TOKEN/GH_TOKEN are deliberately not set: `git` and `gh` read
+        # SANDBOX_GITHUB_TOKEN_FILE on demand, so the token stays out of the
+        # environment of every other process in the session.
         "TERM" => get(ENV, "TERM", "xterm-256color"),
         "TERMINFO" => "/lib/terminfo",
         "LANG" => "C.UTF-8",
@@ -1463,26 +1701,23 @@ function create_sandbox_config(state::AppState; stdin=Base.devnull, stdout=Base.
         "IS_SANDBOX" => "1"
     )
 
-    # Add toolchain environment variables if toolchain is installed
-    if !isempty(readdir(state.toolchain_dir))
-        # Get toolchain environment from BB2
-        # Create the same target spec to get consistent environment
-        target_spec = bb2_target_spec()
-        i686_spec = bb2_i686_target_spec()
+    # Tell programs inside that the terminal is tmux. The host's socket isn't
+    # mounted, so leave that field empty: tmux then uses its default server.
+    isempty(get(ENV, "TMUX", "")) || (env["TMUX"] = ",0,0")
 
-        # Get toolchain environment
-        toolchain_env = Dict{String,String}()
-        source_trees = Dict{String,Vector{BinaryBuilder2.BinaryBuilderSources.AbstractSource}}()
-        env, source_trees = BinaryBuilder2.apply_toolchains(target_spec, env, source_trees)
-        env, source_trees = BinaryBuilder2.apply_toolchains(i686_spec, env, source_trees)
+    # Add the environment and mounts of the BB2 toolchain
+    env, source_trees = toolchain_source_trees(env)
+    for (idx, (prefix, sources)) in enumerate(source_trees)
+        tree_dir = toolchain_tree_dir(state.toolchain_dir, idx, prefix)
+        mounts[prefix] = Sandbox.MountInfo(tree_dir, Sandbox.MountType.Overlayed)
 
-        for (idx, (prefix, srcs)) in enumerate(sort(collect(source_trees); by=first))
-            # Strip leading slashes so that `joinpath()` works as expected,
-            # prefix with `idx` so that we can overlay multiple disparate folders
-            # onto eachother in the sandbox, without clobbering each directory on
-            # the host side.
-            host_path = joinpath(state.toolchain_dir, string(idx, "-", lstrip(prefix, '/')))
-            mounts[prefix] = Sandbox.MountInfo(host_path, Sandbox.MountType.Overlayed)
+        # BB2 sets no `LD_LIBRARY_PATH`, but generates an `ld.so.cache` to be layered onto
+        # the `/etc` of the rootfs. Leave it out, and C++ programs still compile, and yet
+        # none will start: the rootfs's own libstdc++ is older than the one they ask for.
+        loader_config = BinaryBuilderToolchains.LOADER_CONFIG_DIR
+        if any(source -> source_target(source) == loader_config, sources)
+            layers = [joinpath(tree_dir, loader_config), joinpath(mounts["/"].host_path, "etc")]
+            mounts["/etc"] = Sandbox.MountInfo(layers, Sandbox.MountType.Overlayed)
         end
     end
 
@@ -1604,7 +1839,7 @@ rr recording inside guests via the virtual PMU).
         end
 
         github_token_section = ""
-        if isfile(github_token_file(state))
+        if has_sandbox_github_token(state)
             github_token_section = """
 
 ## GitHub Token Refresh
@@ -1627,7 +1862,9 @@ You are running inside a ClaudeBox sandbox - a secure, isolated environment.
   - Node.js and npm for JavaScript development
   - Git for version control
   - GitHub CLI (gh) for GitHub operations
-  - GNU Make (make) for build automation
+  - GNU Make (make) and CMake 4.x (cmake) for build automation
+  - LLD (ld.lld) for faster linking; use `-fuse-ld=lld`, or `-DLLVM_USE_LINKER=lld` when building LLVM
+  - rr (record/replay) and gdb for debugging
   - ripgrep (rg) for fast text searching
   - Python 3 for Python development
   - Julia (nightly) via juliaup for Julia development
@@ -1673,10 +1910,6 @@ EOF"`)
 # Claude Sandbox environment
 export PS1="\\[\\033[32m\\][sandbox]\\[\\033[0m\\] \\w \\\$ "
 export PATH="$SANDBOX_PATH"
-if [ -s "$SANDBOX_GITHUB_TOKEN_FILE" ]; then
-    export GITHUB_TOKEN="\$(cat "$SANDBOX_GITHUB_TOKEN_FILE" 2>/dev/null)"
-    export GH_TOKEN="\$GITHUB_TOKEN"
-fi
 
 # Helpful aliases
 alias ll='ls -la'
